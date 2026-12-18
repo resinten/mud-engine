@@ -1,7 +1,8 @@
 //! In-memory positive Datalog with set semantics.
 use serde_json::{json, Value};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
-use std::sync::Arc;
+mod ivm;
+use ivm::{Batch, Store};
 mod ffi;
 type Result<T> = std::result::Result<T, String>;
 type Row = Vec<String>;
@@ -84,17 +85,6 @@ impl Parser<'_> {
         }
     }
 }
-#[derive(Clone, Default)]
-struct Table {
-    arity: usize,
-    facts: Arc<Set<Row>>,
-    rows: Arc<Set<Row>>,
-}
-#[derive(Clone, Default)]
-struct Store {
-    tables: Map<String, Table>,
-    rules: Set<(Atom, Vec<Atom>)>,
-}
 fn value(s: &str) -> Value {
     serde_json::from_str(s).expect("canonical literal")
 }
@@ -107,102 +97,17 @@ impl Store {
         }
         Ok(())
     }
-    fn declare(&mut self, a: &Atom) -> Result<()> {
-        self.check(a)?;
-        self.tables.entry(a.0.clone()).or_insert_with(|| Table {
-            arity: a.1.len(),
-            ..Default::default()
-        });
-        Ok(())
-    }
-    fn join(&self, body: &[Atom]) -> Set<Binding> {
-        let mut bindings = Set::from([Binding::new()]);
-        for Atom(name, terms) in body {
-            let mut next = Set::new();
-            let Some(t) = self.tables.get(name) else {
-                return next;
-            };
-            for b in bindings {
-                'row: for row in t.rows.iter() {
-                    let mut out = b.clone();
-                    for (term, v) in terms.iter().zip(row) {
-                        if term == "_" {
-                            continue;
-                        }
-                        if variable(term) {
-                            if out.entry(term.clone()).or_insert_with(|| v.clone()) != v {
-                                continue 'row;
-                            }
-                        } else if term != v {
-                            continue 'row;
-                        }
-                    }
-                    next.insert(out);
-                }
-            }
-            bindings = next;
-        }
-        bindings
-    }
-    // Reset only downstream relations. Starting from assertions removes
-    // circular support after a deletion, even in mutually recursive rules.
-    fn refresh(&mut self, mut dirty: Set<String>, old: &Store) -> Value {
-        loop {
-            let n = dirty.len();
-            for (head, body) in &self.rules {
-                if body.iter().any(|a| dirty.contains(&a.0)) {
-                    dirty.insert(head.0.clone());
-                }
-            }
-            if dirty.len() == n {
-                break;
-            }
-        }
-        for name in &dirty {
-            let t = self.tables.get_mut(name).unwrap();
-            t.rows = t.facts.clone();
-        }
-        loop {
-            let mut changed = false;
-            for (Atom(name, terms), body) in &self.rules {
-                if !dirty.contains(name) {
-                    continue;
-                }
-                let matches = self.join(body);
-                let t = self.tables.get_mut(name).unwrap();
-                for b in matches {
-                    let row = terms
-                        .iter()
-                        .map(|s| b.get(s).unwrap_or(s).clone())
-                        .collect();
-                    changed |= Arc::make_mut(&mut t.rows).insert(row);
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        let mut added = vec![];
-        let mut removed = vec![];
-        let empty = Set::new();
-        for name in dirty {
-            let before = old.tables.get(&name).map_or(&empty, |t| t.rows.as_ref());
-            let after = &self.tables[&name].rows;
-            let fact =
-                |r: &Row| json!({"table":name,"row":r.iter().map(|s|value(s)).collect::<Vec<_>>()});
-            added.extend(after.difference(before).map(fact));
-            removed.extend(before.difference(after).map(fact));
-        }
-        json!({"added":added,"removed":removed})
-    }
 }
 /// One independent world. Queries always read committed data.
 #[derive(Default)]
 pub struct Engine {
     live: Store,
-    batch: Option<(Store, Set<String>)>,
+    batch: Option<Batch>,
 }
 impl Engine {
+    pub fn in_transaction(&self) -> bool {
+        self.batch.is_some()
+    }
     /// Execute one command. Any error cancels an open transaction.
     pub fn execute(&mut self, line: &str) -> Result<Value> {
         let result = self.command(line.trim());
@@ -225,17 +130,15 @@ impl Engine {
                 if self.batch.is_some() {
                     return Err("already in transaction".into());
                 }
-                self.batch = Some((self.live.clone(), Set::new()));
+                self.batch = Some(Batch::default());
                 return Ok(ok);
             }
             "rollback" | "commit" => {
-                let (mut next, dirty) = self.batch.take().ok_or("no transaction")?;
+                let batch = self.batch.take().ok_or("no transaction")?;
                 if line == "rollback" {
                     return Ok(ok);
                 }
-                let delta = next.refresh(dirty, &self.live);
-                self.live = next;
-                return Ok(delta);
+                return Ok(self.live.commit(batch));
             }
             _ => {}
         }
@@ -282,29 +185,8 @@ impl Engine {
             }
         }
         let automatic = self.batch.is_none();
-        let (next, dirty) = self
-            .batch
-            .get_or_insert_with(|| (self.live.clone(), Set::new()));
-        next.declare(&head)?;
-        for a in &body {
-            next.declare(a)?
-        }
-        let name = head.0.clone();
-        let changed = if body.is_empty() {
-            let facts = Arc::make_mut(&mut next.tables.get_mut(&name).unwrap().facts);
-            if delete {
-                facts.remove(&head.1)
-            } else {
-                facts.insert(head.1)
-            }
-        } else if delete {
-            next.rules.remove(&(head, body))
-        } else {
-            next.rules.insert((head, body))
-        };
-        if changed {
-            dirty.insert(name);
-        }
+        let batch = self.batch.get_or_insert_with(Batch::default);
+        batch.stage(&self.live, head, body, !delete)?;
         if automatic {
             self.command("commit")
         } else {

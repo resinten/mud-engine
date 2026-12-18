@@ -95,3 +95,90 @@ B(-2)
         json!({"rows":[{"name":"a, \"b\"","n":-2}]})
     );
 }
+
+#[test]
+fn change_rules_and_supports_in_one_batch() {
+    let mut e = Engine::default();
+    run(
+        &mut e,
+        "begin\nA(1,2)\nA(1,3)\nB(x) :- A(x,_)\nC(x) :- B(x)\nB(x) :- C(x)\ncommit",
+    );
+    let d = run(&mut e, "-A(1,2)");
+    assert_eq!(d["removed"], json!([{"table":"A","row":[1,2]}]));
+    let d = run(&mut e, "begin\n-B(x) :- A(x,_)\nB(x) :- A(x,3)\ncommit");
+    assert_eq!(d, json!({"added":[],"removed":[]}));
+    run(&mut e, "B(1)\n-A(1,3)");
+    assert_eq!(run(&mut e, "?C(1)")["rows"], json!([{}]));
+    assert_eq!(run(&mut e, "-B(1)")["removed"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn recursive_batches_match_independent_transitive_closure() {
+    let mut e = Engine::default();
+    run(
+        &mut e,
+        "Path(x,y) :- Edge(x,y)\nPath(x,z) :- Path(x,y), Path(y,z)",
+    );
+    let mut edges = [[false; 7]; 7];
+    let mut old = edges;
+    let mut seed = 83u32;
+    for _ in 0..100 {
+        run(&mut e, "begin");
+        for _ in 0..4 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let (x, y) = ((seed % 7) as usize, ((seed / 7) % 7) as usize);
+            edges[x][y] = !edges[x][y];
+            let sign = if edges[x][y] { "" } else { "-" };
+            run(&mut e, &format!("{sign}Edge({x},{y})"));
+        }
+        let d = run(&mut e, "commit");
+        let mut path = edges;
+        for k in 0..7 {
+            for x in 0..7 {
+                for y in 0..7 {
+                    path[x][y] |= path[x][k] && path[k][y];
+                }
+            }
+        }
+        let mut expected = vec![];
+        let mut added = vec![];
+        let mut removed = vec![];
+        for x in 0..7 {
+            for y in 0..7 {
+                if path[x][y] {
+                    expected.push(json!({"x":x,"y":y}));
+                }
+                if path[x][y] != old[x][y] {
+                    let list = if path[x][y] { &mut added } else { &mut removed };
+                    list.push(json!([x, y]));
+                }
+            }
+        }
+        for (key, rows) in [("added", added), ("removed", removed)] {
+            let actual: Vec<_> = d[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["table"] == "Path")
+                .map(|r| r["row"].clone())
+                .collect();
+            assert_eq!(actual, rows);
+        }
+        assert_eq!(run(&mut e, "?Path(x,y)")["rows"], json!(expected));
+        old = path;
+    }
+}
+
+#[test]
+fn indexed_join_handles_repeated_variables_constants_and_projection() {
+    let mut e = Engine::default();
+    run(&mut e,"begin\nPair(1,1)\nPair(1,2)\nPair(2,2)\nPair(2,3)\nTag(2,7)\nTag(2,8)\nPick(x) :- Tag(x,_), Pair(x,x), Pair(x,3)\ncommit");
+    assert_eq!(run(&mut e, "?Pick(x)")["rows"], json!([{"x":2}]));
+    assert_eq!(
+        run(&mut e, "?Pair(x,x),Tag(x,_),Pair(_,x)")["rows"],
+        json!([{"x":2}])
+    );
+    let delta = run(&mut e, "begin\n-Tag(2,7)\n-Tag(2,8)\nTag(2,9)\ncommit");
+    assert_eq!(delta["removed"].as_array().unwrap().len(), 2);
+    assert_eq!(run(&mut e, "-Pair(2,3)\n?Pick(x)")["rows"], json!([]));
+}

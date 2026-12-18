@@ -77,6 +77,27 @@ fn world_test(n: usize) {
         json!({"added":[{"table":"At","row":[0,1]}],"removed":[
         {"table":"At","row":[0,0]},{"table":"CanEnter","row":[0,0]},{"table":"CanGo","row":[0,10]}]})
     );
+
+    // Exercise different keys, crossing the permission boundary each time.
+    let mut samples = Vec::new();
+    for i in 1..=1000 {
+        let player = (i * 3571) % n;
+        let room = player % 10;
+        let start = Instant::now();
+        command(&mut w, "begin");
+        command(&mut w, &format!("-At({player},{room})"));
+        command(&mut w, &format!("At({player},{})", room ^ 1));
+        let delta = command(&mut w, "commit");
+        samples.push(start.elapsed().as_secs_f64() * 1e6);
+        let expected = if room % 2 == 0 { 1 } else { 3 };
+        assert_eq!(count(&delta["added"]), expected);
+        assert_eq!(count(&delta["removed"]), 4 - expected);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "1,000 moves: p50 {:.2} µs, p95 {:.2} µs",
+        samples[499], samples[949]
+    );
 }
 
 fn equal_join(n: usize) {
@@ -94,10 +115,10 @@ fn equal_join(n: usize) {
 }
 
 fn main() {
-    for n in [1000, 2000, 4000] {
+    for n in [1000, 2000, 4000, 10_000] {
         equal_join(n);
     }
-    for n in [10_000, 100_000] {
+    for n in [5_000, 10_000, 100_000] {
         world_test(n);
     }
 }

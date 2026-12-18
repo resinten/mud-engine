@@ -26,53 +26,52 @@ the first rule's body and returns all five variables. The full view returns
 two columns. Timings include constructing JSON values in memory and exclude
 destroying the returned results, encoding them as text, IPC and rendering.
 
-The final transaction moves player 0 from room 0 to room 1. This adds one
+The first timed move moves player 0 from room 0 to room 1. This adds one
 location and retracts the previous location and both permissions. The
 measurement includes beginning the transaction, staging both changes and
-committing. Copying the location set on first write and rebuilding affected
-views both contribute to the cost.
+committing. The benchmark then moves 1,000 distinct players
+between neighboring rooms, one transaction at a time, checking the number
+of insertions and deletions each time. The reported percentiles include
+command formatting, parsing, staging, propagation and delta construction.
+They exclude result validation and destruction.
 
-## Measurements
 
-These are median wall-clock times from three separate runs of the optimized
-executable on Linux x86-64 (AMD EPYC 9V74, Rust 1.85.1, engine ba62752).
-Each process runs the smaller tests first. Results vary with allocator,
-hardware and host load.
+## Indexed engine results
 
-| Operation | 10,000 players | 100,000 players |
+Median of three optimized runs on Linux x86-64 (AMD EPYC 9V74, Rust 1.100.1).
+The p50 and p95 entries are medians of per-run percentiles. The first move
+immediately follows a large query, so it is reported separately. All numbers
+are wall-clock measurements on a shared host, not latency guarantees.
+
+| Operation | 5,000 players | 10,000 players | 100,000 players |
+|---|---:|---:|---:|
+| Stage facts | 4.583 ms | 7.433 ms | 85.929 ms |
+| Commit facts | 21.012 ms | 41.683 ms | 564.138 ms |
+| Commit both rules | 27.463 ms | 61.967 ms | 1,174.709 ms |
+| Read one player | 1.097 ms | 1.139 ms | 5.356 ms |
+| Full CanGo view | 5.746 ms | 19.008 ms | 470.812 ms |
+| Five-table query | 7.461 ms | 30.146 ms | 474.887 ms |
+| First move | 0.129 ms | 1.491 ms | 2.826 ms |
+| Repeated moves, p50 | 11.930 µs | 14.180 µs | 16.640 µs |
+| Repeated moves, p95 | 37.050 µs | 34.790 µs | 37.880 µs |
+
+## Equal-sized joins
+
+Each player matches one location in `?Player(p), At(p,r)`. Only the query
+is timed. The original figures come from [the pre-index benchmark](https://github.com/resinten/mud-engine/blob/b87c137/BENCHMARK.md)
+using Rust 1.85.1. Toolchains and host load differ between measurements.
+
+| Rows per table | Original | Indexed |
 |---|---:|---:|
-| Stage facts | 8.02 ms | 132.22 ms |
-| Commit facts | 16.63 ms | 578.96 ms |
-| Commit both rules | 703.34 ms | 10,271.84 ms |
-| Read one player from CanGo | 3.80 ms | 6.62 ms |
-| Read all CanGo rows | 20.98 ms | 388.42 ms |
-| Run five-table query | 264.10 ms | 2,721.64 ms |
-| Move one player | 715.68 ms | 9,499.70 ms |
+| 1,000 | 97.28 ms | 2.52 ms |
+| 2,000 | 432.46 ms | 5.57 ms |
+| 4,000 | 1,759.68 ms | 16.53 ms |
+| 10,000 | — | 58.96 ms |
 
-## When both tables grow
-
-A separate query joins two equally sized tables on player ID.
-Each player matches exactly one location. Only the query is timed.
-
-```prolog
-?Player(p), At(p,r)
-```
-
-| Rows per table | Candidate pairs | Median |
-|---:|---:|---:|
-| 1,000 | 1,000,000 | 97.28 ms |
-| 2,000 | 4,000,000 | 432.46 ms |
-| 4,000 | 16,000,000 | 1,759.68 ms |
-
-Doubling both inputs roughly quadruples elapsed time. The current join
-scans every candidate for each binding and clones that binding before
-checking equality. At 100,000 rows on each side this would examine ten
-billion pairs. That case was deliberately excluded from the default run.
-
-For interactive use, the main costs to address are indexing joins by bound
-columns and updating derived rows from transaction deltas. A small output
-delta alone gives no guarantee of a cheap commit. Until then, batch changes
-and keep expensive commits off the rendering thread.
-
-Peak resident memory across the last two runs was about 202 MiB, measured
-for the benchmark process on Linux via getrusage, excluding Cargo.
+At 10,000 players the original engine took 715.68 ms for the first move.
+It rebuilt both views. The new engine probes hash buckets using the changed
+row, then propagates matching consequences. Initial loads still populate
+every index. Rules affecting many players can still produce large deltas.
+Peak resident memory for the full process rose from about 202 MiB to
+259 MiB (Linux getrusage, excluding compilation). The new benchmark also
+includes more test cases. The workload measures the Rust library only.

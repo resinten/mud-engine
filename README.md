@@ -14,6 +14,29 @@ cargo build --release --locked --workspace
 target/release/mud < demo.mud
 ```
 
+## Interactive console
+
+Run `mud --pretty` in a terminal, or `cargo run --release -- --pretty` from
+source. Commands go in the bottom prompt. The transcript above shows
+additions in green, removals in red, result counts and execution time.
+The header indicates whether writes are staged. Try the commands below
+one line at a time.
+
+| Key | Action |
+|---|---|
+| Enter | Execute the current line |
+| ↑ / ↓ | Recall commands or restore the current draft |
+| ← / → / Home / End | Move the cursor |
+| Page Up / Page Down | Scroll the transcript |
+| Esc | Reset the prompt and scroll position |
+| Ctrl+L or `:clear` | Clear the display and keep the world |
+| `:help` | Show command examples |
+| Ctrl+C, Ctrl+D or `:quit` | Exit and discard the in-memory world |
+
+The console retains 256 commands and 5,000 transcript entries, and previews
+up to 1,000 items per result array. Run without flags for complete JSON
+output and scripting.
+
 ## Command protocol
 
 Send one UTF-8 command per line. Read one flushed JSON object per command.
@@ -93,11 +116,23 @@ cc tests/client.c -Ltarget/release -lmud -o client
 LD_LIBRARY_PATH=target/release ./client
 ```
 
-The engine shares unchanged sets across transaction snapshots. It rebuilds
-changed relations and their downstream dependents from assertions to a
-least fixed point, then compares visible sets. Joins scan rows. Large
-recursive closures and cross products may be expensive. Use trusted rules,
-batch writes and benchmark before placing updates on a frame-critical path.
+## Incremental view maintenance
+
+Transactions stage the last operation for each fact and rule. At commit,
+each visible insertion or deletion drives the matching rule body positions.
+Every relation has hash indexes on each column. Joins probe the smallest
+available bucket for the current bindings and check any remaining columns.
+A newly installed rule is evaluated against existing data.
+
+Deletions use delete/rederive (DRed). The engine temporarily removes affected
+consequences, checks for surviving proofs, and propagates restorations.
+This handles recursive cycles without counting circular proofs as support.
+Clients receive only net visible changes. Removing a rule can require
+evaluating its complete body. Changes with high fan-out, large recursive
+closures, unbound cross products and full result serialization can still
+be expensive. The indexes also cost memory. Use trusted rules and benchmark
+your workload before running it on the rendering thread.
+
 There is no persistence or network server.
 
 ## Performance

@@ -1,6 +1,8 @@
 //! In-memory positive Datalog with set semantics.
 use serde_json::{json, Value};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
+mod checkpoint;
+pub use checkpoint::CheckpointFormat;
 mod ivm;
 use ivm::{Batch, Store};
 mod ffi;
@@ -142,6 +144,23 @@ impl Engine {
             }
             _ => {}
         }
+        if matches!(cmd, "save" | "load" | "verify") {
+            let arg = arg.trim();
+            let path = if arg.starts_with('"') {
+                serde_json::from_str::<String>(arg).map_err(|e| e.to_string())?
+            } else {
+                arg.to_owned()
+            };
+            if path.is_empty() {
+                return Err(format!("usage: {cmd} <path>"));
+            }
+            match cmd {
+                "save" => self.save(&path)?,
+                "load" => self.load(&path)?,
+                _ => Self::verify(&path)?,
+            }
+            return Ok(json!({"ok":true,"checkpoint":cmd,"path":path}));
+        }
         if cmd == "tables" {
             return Ok(
                 json!({"tables":self.live.tables.iter().filter(|(n,_)|n.starts_with(arg.trim())).map(|(n,t)|json!({"name":n,"arity":t.arity,"count":t.rows.len()})).collect::<Vec<_>>()}),
@@ -175,15 +194,7 @@ impl Engine {
             return Ok(json!({"rows":rows}));
         }
         let delete = line.starts_with('-');
-        let mut p = Parser(line.strip_prefix(['+', '-']).unwrap_or(line));
-        let head = p.atom()?;
-        let body = if p.take(":-") { p.body()? } else { vec![] };
-        p.end()?;
-        for term in &head.1 {
-            if variable(term) && (term == "_" || !body.iter().any(|a| a.1.contains(term))) {
-                return Err(format!("unbound variable {term}, quote string constants"));
-            }
-        }
+        let (head, body) = parse_statement(line.strip_prefix(['+', '-']).unwrap_or(line))?;
         let automatic = self.batch.is_none();
         let batch = self.batch.get_or_insert_with(Batch::default);
         batch.stage(&self.live, head, body, !delete)?;
@@ -193,4 +204,17 @@ impl Engine {
             Ok(ok)
         }
     }
+}
+
+fn parse_statement(line: &str) -> Result<(Atom, Vec<Atom>)> {
+    let mut p = Parser(line);
+    let head = p.atom()?;
+    let body = if p.take(":-") { p.body()? } else { vec![] };
+    p.end()?;
+    for term in &head.1 {
+        if variable(term) && (term == "_" || !body.iter().any(|a| a.1.contains(term))) {
+            return Err(format!("unbound variable {term}, quote string constants"));
+        }
+    }
+    Ok((head, body))
 }

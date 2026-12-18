@@ -53,6 +53,7 @@ impl Console {
             for s in [
                 r#"Player("tom")   ·   -Player("tom")   ·   ?Player(name)"#,
                 "CanGo(p,d) :- At(p,r), Exit(r,d)",
+                "save world.mud   verify world.mud   load world.mud",
                 "begin   commit   rollback   tables Can   rules Can",
                 "↑ ↓ history   Home End edit   PgUp PgDn scroll   :clear   Ctrl+C quit",
             ] {
@@ -122,6 +123,9 @@ impl Console {
                     self.push(MUTED, "  … showing first 1,000");
                 }
             }
+        }
+        if let Some(op) = v["checkpoint"].as_str() {
+            summary.push(format!("{op} OK  {}", v["path"]));
         }
         if summary.is_empty() {
             summary.push("OK".into())

@@ -9,19 +9,45 @@ type Bucket = HashSet<Arc<Row>>;
 #[derive(Default)]
 pub(super) struct Table {
     pub arity: usize,
-    facts: Set<Row>,
+    pub(super) facts: Set<Arc<Row>>,
     pub rows: Bucket,
     indexes: Vec<HashMap<String, Bucket>>,
 }
 
 impl Table {
+    pub(super) fn new(arity: usize) -> Self {
+        Self {
+            arity,
+            indexes: vec![HashMap::new(); arity],
+            ..Self::default()
+        }
+    }
     fn insert(&mut self, row: &Row) -> bool {
         if self.rows.contains(row) {
             return false;
         }
-        let shared = Arc::new(row.clone());
-        self.rows.insert(shared.clone());
-        for (index, key) in self.indexes.iter_mut().zip(row) {
+        let shared = self
+            .facts
+            .get(row)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(row.clone()));
+        self.index_row(shared)
+    }
+
+    // Restore uses the same allocation for assertions and all index entries.
+    pub(super) fn restore_row(&mut self, row: Row, asserted: bool) -> bool {
+        let shared = Arc::new(row);
+        if asserted {
+            self.facts.insert(shared.clone());
+        }
+        self.index_row(shared)
+    }
+
+    fn index_row(&mut self, shared: Arc<Row>) -> bool {
+        if !self.rows.insert(shared.clone()) {
+            return false;
+        }
+        for (index, key) in self.indexes.iter_mut().zip(shared.iter()) {
             index.entry(key.clone()).or_default().insert(shared.clone());
         }
         true
@@ -201,18 +227,14 @@ impl Store {
 
     pub fn commit(&mut self, batch: Batch) -> Value {
         for (name, arity) in batch.schema {
-            self.tables.entry(name).or_insert_with(|| Table {
-                arity,
-                indexes: vec![HashMap::new(); arity],
-                ..Table::default()
-            });
+            self.tables.entry(name).or_insert_with(|| Table::new(arity));
         }
         let mut remove = VecDeque::new();
         let mut insert = VecDeque::new();
         for (a, add) in batch.facts {
             let facts = &mut self.tables.get_mut(&a.0).unwrap().facts;
             if add {
-                if facts.insert(a.1.clone()) {
+                if facts.insert(Arc::new(a.1.clone())) {
                     insert.push_back(a)
                 }
             } else if facts.remove(&a.1) {

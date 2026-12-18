@@ -67,6 +67,77 @@ Remove Tom with `-Player("tom")`. The resulting delta includes both changes.
 * Writes auto-commit unless grouped with begin and commit. Staged writes, begin and rollback acknowledge with {"ok":true}. Queries and catalog commands see the last commit. Any command error returns an error field and aborts the entire open batch. Stop sending the batch on error because later writes will auto-commit. EOF discards pending work.
 * Commit returns net added and removed arrays, including derived rows. Apply the entire delta before rendering a frame. Changes to definitions alone can produce empty arrays.
 
+## Single-file checkpoints
+
+The same commands work in the terminal, JSON protocol, Godot and C clients.
+Use a native filesystem path. A relative path starts in the process working
+directory. The parent directory must exist. Paths may be plain or JSON-quoted.
+
+```text
+Player("tom")
+CanPlay(p) :- Player(p)
+save world.mud
+verify world.mud
+-Player("tom")
+load world.mud
+?CanPlay("tom")
+```
+
+A successful save replies with
+`{"ok":true,"checkpoint":"save","path":"world.mud"}`.
+Check for `ok` before rotating files. Errors contain an `error` string.
+
+* **save** writes a temporary file in the same directory, syncs it, compares
+  the bytes read back, then installs the file atomically. Saving to the same
+  path replaces a previous MUD checkpoint. Existing destinations must be
+  regular files with the MUD header. On Unix the engine also syncs the
+  directory. If that last sync fails the error says the file was already
+  installed. Use one writer per path and a filesystem supporting atomic renames.
+* **verify** reads the checksum and fully decodes the file into a temporary
+  world without changing live data. It checks structural validity and
+  rebuilds indexes. It does not recalculate rule results.
+* **load** replaces the whole world only after successful decoding. A
+  missing, corrupt or unsupported file leaves the current world intact.
+  Requery any client-side caches after load. No change delta is emitted.
+* Commit or roll back before saving or loading. As with other command errors,
+  attempting either command inside a transaction aborts it. Direct Rust
+  methods return an error while leaving the open transaction alone.
+
+For rotation with a fallback, save to the inactive slot, for example
+`save world-b.mud`, then run `verify world-b.mud`. After both succeed,
+mark B current in your application. Keep A until the next rotation.
+A single slot also works if the built-in readback and replacement are sufficient.
+
+```rust
+world.save("world.mud")?;
+mud::Engine::verify("world.mud")?;
+world.load("world.mud")?;
+```
+
+Godot can convert its per-user save path to a native path.
+
+```gdscript
+var path = JSON.stringify(ProjectSettings.globalize_path("user://world.mud"))
+var reply = JSON.parse_string(world.execute("save " + path))
+if reply.get("ok", false):
+    print("Checkpoint saved")
+else:
+    push_error(reply.error)
+```
+
+Checkpoints include declared arities (even for empty tables), rules, asserted
+facts and materialized views. The engine reconstructs hash indexes directly.
+A load temporarily holds the old world, the file bytes and the new world in
+memory. Operations are synchronous. Keep file commands and checkpoint files
+under application control. Only pass trusted commands to the engine since
+they have the process's filesystem access. CRC32 detects accidental corruption
+and provides no authentication.
+
+The extension is arbitrary. The header selects the codec. The default is
+`CheckpointFormat::BinaryV1`, also available through `Engine::save_as`.
+See [the format specification](CHECKPOINT.md) and run
+`cargo bench --locked --bench checkpoint` to measure local performance.
+
 ## Embedding
 
 Add this directory as a Cargo path dependency. Keep an engine per world.
@@ -133,7 +204,7 @@ closures, unbound cross products and full result serialization can still
 be expensive. The indexes also cost memory. Use trusted rules and benchmark
 your workload before running it on the rendering thread.
 
-There is no persistence or network server.
+Checkpoints are explicit. There is no automatic saving or network server.
 
 ## Performance
 

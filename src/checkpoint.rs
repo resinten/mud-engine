@@ -61,6 +61,8 @@ impl Engine {
             return Err("commit or roll back before loading".into());
         }
         self.live = read_store(path.as_ref())?;
+        #[cfg(feature = "debug-server")]
+        self.stop_debug();
         Ok(())
     }
     /// Exercise the full restore path without modifying any world.

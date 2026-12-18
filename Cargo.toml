@@ -25,3 +25,10 @@ harness = false
 [[bench]]
 name = "checkpoint"
 harness = false
+
+[features]
+debug-server = ["dep:getrandom"]
+
+[dependencies.getrandom]
+version = "0.4"
+optional = true

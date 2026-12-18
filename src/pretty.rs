@@ -14,7 +14,7 @@ const INK: Color = Color::Rgb(16, 21, 32);
 
 #[derive(Default)]
 struct Console {
-    world: mud::Engine,
+    world: crate::Session,
     log: VecDeque<(Color, String)>,
     input: String,
     cursor: usize,
@@ -53,7 +53,11 @@ impl Console {
             for s in [
                 r#"Player("tom")   ·   -Player("tom")   ·   ?Player(name)"#,
                 "CanGo(p,d) :- At(p,r), Exit(r,d)",
-                "save world.mud   verify world.mud   load world.mud",
+                if matches!(self.world, crate::Session::Local(_)) {
+                    "save world.mud   verify world.mud   load world.mud"
+                } else {
+                    "Connected to game · checkpoint commands disabled"
+                },
                 "begin   commit   rollback   tables Can   rules Can",
                 "↑ ↓ history   Home End edit   PgUp PgDn scroll   :clear   Ctrl+C quit",
             ] {
@@ -70,7 +74,10 @@ impl Console {
             Err(msg) => {
                 self.push(
                     ROSE,
-                    if batch {
+                    if batch
+                        && !self.world.in_transaction()
+                        && !matches!(self.world, crate::Session::Disconnected)
+                    {
                         format!("{msg} · transaction rolled back")
                     } else {
                         msg
@@ -210,7 +217,9 @@ impl Console {
             Constraint::Length(1),
         ])
         .areas(area);
-        let mode = if self.world.in_transaction() {
+        let mode = if matches!(self.world, crate::Session::Disconnected) {
+            " OFFLINE ".black().bg(ROSE)
+        } else if self.world.in_transaction() {
             " TRANSACTION ".black().on_yellow()
         } else {
             " LIVE ".black().bg(MINT)
@@ -218,7 +227,11 @@ impl Console {
         f.render_widget(
             Line::from(vec![
                 " MUD ".bold().fg(SKY),
-                " /  Rules console   ".fg(MUTED),
+                match self.world {
+                    crate::Session::Remote { .. } => " /  Attached to game   ".fg(SKY),
+                    crate::Session::Disconnected => " /  Disconnected   ".fg(ROSE),
+                    _ => " /  Rules console   ".fg(MUTED),
+                },
                 mode,
             ]),
             title,
@@ -282,8 +295,11 @@ impl Console {
     }
 }
 
-pub fn run() -> io::Result<()> {
-    let mut app = Console::default();
+pub fn run(world: crate::Session) -> io::Result<()> {
+    let mut app = Console {
+        world,
+        ..Default::default()
+    };
     app.push(MINT, "  Ready   ·   Type :help for commands");
     app.push(MUTED, r#"  Try Player("tom") followed by ?Player(name)"#);
     let mut terminal = ratatui::try_init()?;

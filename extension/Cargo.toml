@@ -9,3 +9,6 @@ crate-type = ["cdylib"]
 [dependencies]
 mud = { path = ".." }
 godot = { version = "0.2.4", default-features = false, features = ["api-4-2"] }
+
+[features]
+debug-server = ["mud/debug-server"]

@@ -38,7 +38,7 @@ jobs:
       - name: Stage and check binaries
         run: |
           mkdir -p dist/addons/mud/bin
-          cp target/release/${{ matrix.exe }} target/release/${{ matrix.lib }} mud.h README.md demo.mud dist/
+          cp target/release/${{ matrix.exe }} target/release/${{ matrix.lib }} mud.h README.md DEBUG.md demo.mud dist/
           cp godot/addons/mud/mud.gdextension dist/addons/mud/
           cp target/release/${{ matrix.extension }} dist/addons/mud/bin/
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -67,4 +67,30 @@ jobs:
         with:
           name: mud-${{ matrix.platform }}
           path: ${{ runner.os == 'Windows' && 'dist/' || 'mud-*.tar.gz' }}
+          if-no-files-found: error
+
+      # Always stage the shipping binaries first. Never mix server-enabled
+      # libraries into the standard artifact.
+      - name: Build and test optional development libraries
+        run: |
+          cargo test --release --locked --workspace --features debug-server
+          cargo build --release --locked --workspace --features debug-server
+          mkdir -p dev/addons/mud/bin
+          cp dist/${{ matrix.exe }} target/release/${{ matrix.lib }} mud.h DEBUG.md dev/
+          cp godot/addons/mud/mud.gdextension dev/addons/mud/
+          cp target/release/${{ matrix.extension }} dev/addons/mud/bin/
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp target/release/mud.dll.lib dev/
+          else
+            tar -czf development-${{ matrix.platform }}.tar.gz -C dev .
+          fi
+      - name: Attach CLI to live Godot and verify edits
+        if: runner.os == 'Linux'
+        run: |
+          cp dev/addons/mud/bin/* godot/addons/mud/bin/
+          timeout 40 python3 tests/live_console.py ./Godot_v4.7.2-stable_linux.x86_64 dev/mud
+      - uses: actions/upload-artifact@v4
+        with:
+          name: development-only-${{ matrix.platform }}
+          path: ${{ runner.os == 'Windows' && 'dev/' || 'development-*.tar.gz' }}
           if-no-files-found: error

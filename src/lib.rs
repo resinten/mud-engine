@@ -2,6 +2,8 @@
 use serde_json::{json, Value};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 mod checkpoint;
+#[cfg(feature = "debug-server")]
+mod debug;
 pub use checkpoint::CheckpointFormat;
 mod ivm;
 use ivm::{Batch, Store};
@@ -105,6 +107,8 @@ impl Store {
 pub struct Engine {
     live: Store,
     batch: Option<Batch>,
+    #[cfg(feature = "debug-server")]
+    debugger: Option<debug::Server>,
 }
 impl Engine {
     pub fn in_transaction(&self) -> bool {

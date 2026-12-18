@@ -32,3 +32,31 @@ pub unsafe extern "C" fn mud_free(engine: *mut Engine) {
         drop(Box::from_raw(engine))
     }
 }
+
+#[cfg(feature = "debug-server")]
+#[no_mangle]
+pub unsafe extern "C" fn mud_debug_start(engine: *mut Engine) -> *mut c_char {
+    let Some(world) = engine.as_mut() else {
+        return std::ptr::null_mut();
+    };
+    let result = world
+        .start_debug()
+        .unwrap_or_else(|e| serde_json::json!({"error":e}));
+    CString::new(result.to_string()).unwrap().into_raw()
+}
+#[cfg(feature = "debug-server")]
+#[no_mangle]
+pub unsafe extern "C" fn mud_debug_poll(engine: *mut Engine) -> *mut c_char {
+    engine
+        .as_mut()
+        .and_then(Engine::poll_debug)
+        .map(|v| CString::new(v.to_string()).unwrap().into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+#[cfg(feature = "debug-server")]
+#[no_mangle]
+pub unsafe extern "C" fn mud_debug_stop(engine: *mut Engine) {
+    if let Some(world) = engine.as_mut() {
+        world.stop_debug()
+    }
+}

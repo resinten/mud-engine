@@ -2,6 +2,11 @@ extends SceneTree
 
 func _initialize():
     var world = MudEngine.new()
+    for method in ["start_debug", "poll_debug", "stop_debug"]:
+        if world.has_method(method):
+            push_error("Debug API present in shipping extension")
+            quit(1)
+            return
     world.execute("begin")
     world.execute("CanPlay(p) :- Player(p)")
     world.execute('Player("tom")')

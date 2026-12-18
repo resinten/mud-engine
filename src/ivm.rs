@@ -93,7 +93,7 @@ pub(super) struct Store {
 // Last write wins within a transaction. Staging never copies committed rows.
 #[derive(Default)]
 pub(super) struct Batch {
-    schema: Map<String, usize>,
+    pub(super) schema: Map<String, usize>,
     facts: Map<Atom, bool>,
     rules: Map<Rule, bool>,
 }

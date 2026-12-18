@@ -14,6 +14,14 @@ cargo build --release --locked --workspace
 target/release/mud < demo.mud
 ```
 
+## Debug a live game
+
+Use the separate `development-only-<platform>` artifact and follow the
+[Godot, Rust and C setup](DEBUG.md). Run `mud --connect PORT` and enter
+the local session token to open the interactive console on the running
+world. Ship the standard `mud-<platform>` artifact. Its libraries have
+the debug server compiled out.
+
 ## Interactive console
 
 Run `mud --pretty` in a terminal, or `cargo run --release -- --pretty` from
@@ -69,7 +77,7 @@ Remove Tom with `-Player("tom")`. The resulting delta includes both changes.
 
 ## Single-file checkpoints
 
-The same commands work in the terminal, JSON protocol, Godot and C clients.
+Checkpoint commands work in local sessions, Godot and C. Attached debug clients cannot access files.
 Use a native filesystem path. A relative path starts in the process working
 directory. The parent directory must exist. Paths may be plain or JSON-quoted.
 
@@ -204,7 +212,7 @@ closures, unbound cross products and full result serialization can still
 be expensive. The indexes also cost memory. Use trusted rules and benchmark
 your workload before running it on the rendering thread.
 
-Checkpoints are explicit. There is no automatic saving or network server.
+Checkpoints are explicit. There is no automatic saving. The optional local debug server is disabled by default.
 
 ## Performance
 

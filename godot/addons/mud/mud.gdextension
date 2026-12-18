@@ -1,0 +1,8 @@
+[configuration]
+entry_symbol = "gdext_rust_init"
+compatibility_minimum = "4.2"
+
+[libraries]
+linux.x86_64 = "res://addons/mud/bin/libmud_godot.so"
+windows.x86_64 = "res://addons/mud/bin/mud_godot.dll"
+macos.arm64 = "res://addons/mud/bin/libmud_godot.dylib"

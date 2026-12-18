@@ -1,0 +1,59 @@
+name: Build MUD engine
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+            lib: libmud.so
+            extension: libmud_godot.so
+            exe: mud
+          - os: windows-latest
+            platform: windows-x86_64
+            lib: mud.dll
+            extension: mud_godot.dll
+            exe: mud.exe
+          - os: macos-15
+            platform: macos-arm64
+            lib: libmud.dylib
+            extension: libmud_godot.dylib
+            exe: mud
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release --workspace
+      - name: Stage and check binaries
+        run: |
+          mkdir -p dist/addons/mud/bin
+          cp target/release/${{ matrix.exe }} target/release/${{ matrix.lib }} mud.h README.md demo.mud dist/
+          cp godot/addons/mud/mud.gdextension dist/addons/mud/
+          cp target/release/${{ matrix.extension }} dist/addons/mud/bin/
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp target/release/mud.dll.lib dist/
+          else
+            cc tests/client.c -Ldist -lmud -o client
+            LD_LIBRARY_PATH="$PWD/dist" DYLD_LIBRARY_PATH="$PWD/dist" ./client
+          fi
+          dist/${{ matrix.exe }} < demo.mud > replies.jsonl
+          grep -q '"name":"tom"' replies.jsonl
+      - name: Preserve executable permissions
+        if: runner.os != 'Windows'
+        run: tar -czf mud-${{ matrix.platform }}.tar.gz -C dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mud-${{ matrix.platform }}
+          path: ${{ runner.os == 'Windows' && 'dist/' || 'mud-*.tar.gz' }}
+          if-no-files-found: error

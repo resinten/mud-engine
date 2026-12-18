@@ -49,6 +49,13 @@ jobs:
           fi
           dist/${{ matrix.exe }} < demo.mud > replies.jsonl
           grep -q '"name":"tom"' replies.jsonl
+      - name: Stage playable Last Light project
+        run: |
+          mkdir -p sample/addons/mud/bin sample/.godot
+          cp examples/last_light/{project.godot,*.gd,main.tscn,preview.png,README.md} sample/
+          cp examples/last_light/addons/mud/mud.gdextension sample/addons/mud/
+          cp dist/addons/mud/bin/* sample/addons/mud/bin/
+          echo "res://addons/mud/mud.gdextension" > sample/.godot/extension_list.cfg
       - name: Test the packaged extension in Godot
         if: runner.os == 'Linux'
         run: |
@@ -60,6 +67,13 @@ jobs:
           echo "res://addons/mud/mud.gdextension" > godot/.godot/extension_list.cfg
           timeout 90 ./Godot_v4.7.2-stable_linux.x86_64 --headless --path godot --import
           timeout 30 ./Godot_v4.7.2-stable_linux.x86_64 --headless --path godot --script smoke.gd | grep 'MUD smoke test passed'
+          timeout 30 ./Godot_v4.7.2-stable_linux.x86_64 --headless --path sample --script smoke.gd | grep 'Last Light mouse playthrough passed'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: last-light-${{ matrix.platform }}
+          path: sample/
+          include-hidden-files: true
+          if-no-files-found: error
       - name: Preserve executable permissions
         if: runner.os != 'Windows'
         run: tar -czf mud-${{ matrix.platform }}.tar.gz -C dist .

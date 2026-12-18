@@ -3,3 +3,6 @@
 /godot/.godot/
 /godot/addons/mud/bin/
 *.uid
+/examples/last_light/.godot/
+/examples/last_light/addons/mud/bin/
+/examples/last_light/*.import

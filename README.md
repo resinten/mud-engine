@@ -4,6 +4,15 @@ Each engine owns one in-memory world. Download the artifact for your platform fr
 
 Every push, pull request and manual run builds the CLI, C shared library and Godot extension for Linux x86-64, Windows x86-64 and macOS Apple Silicon. Builds are unsigned.
 
+## Play the Godot example
+
+[Last Light](examples/last_light) is a short point-and-click game. Hover
+over a harbor object to query the engine for available commands. Try the
+sea chest before and after taking the key. Download the `last-light`
+artifact for your platform or follow the example's build instructions.
+
+[![Last Light showing hover commands](examples/last_light/preview.png)](examples/last_light)
+
 ## Build from source
 
 Use stable Rust. Omit `--workspace` to build just the core and CLI.

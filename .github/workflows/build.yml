@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: cargo test --locked --workspace
+      - run: cargo test --release --locked --workspace
       - run: cargo build --locked --release --workspace
       - name: Stage and check binaries
         run: |
@@ -49,6 +49,17 @@ jobs:
           fi
           dist/${{ matrix.exe }} < demo.mud > replies.jsonl
           grep -q '"name":"tom"' replies.jsonl
+      - name: Test the packaged extension in Godot
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL --retry 3 https://github.com/godotengine/godot/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip -o godot.zip
+          echo "cadd3204e728a35d3f13adb7fd0d7902636b79f6b95c40c265eb73b6c35329e4  godot.zip" | sha256sum -c -
+          unzip -q godot.zip
+          cp -r dist/addons/mud/bin godot/addons/mud/
+          mkdir -p godot/.godot
+          echo "res://addons/mud/mud.gdextension" > godot/.godot/extension_list.cfg
+          timeout 90 ./Godot_v4.7.2-stable_linux.x86_64 --headless --path godot --import
+          timeout 30 ./Godot_v4.7.2-stable_linux.x86_64 --headless --path godot --script smoke.gd | grep 'MUD smoke test passed'
       - name: Preserve executable permissions
         if: runner.os != 'Windows'
         run: tar -czf mud-${{ matrix.platform }}.tar.gz -C dist .

@@ -68,11 +68,15 @@ func _ready():
     print(result.rows)
 ```
 
+On Linux, a first headless editor import can abort at shutdown when it discovers the extension late. The smoke project pre-registers the extension before launching Godot. For your own project, with the editor closed, add `res://addons/mud/mud.gdextension` on its own line in `.godot/extension_list.cfg` if needed. Preserve existing entries.
+
 To test a local Linux build from the repository root, run
 
 ```sh
 mkdir -p godot/addons/mud/bin
 cp target/release/libmud_godot.so godot/addons/mud/bin/
+mkdir -p godot/.godot
+echo "res://addons/mud/mud.gdextension" > godot/.godot/extension_list.cfg
 godot --headless --path godot --import
 godot --headless --path godot --script smoke.gd
 ```

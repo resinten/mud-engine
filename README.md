@@ -99,3 +99,9 @@ least fixed point, then compares visible sets. Joins scan rows. Large
 recursive closures and cross products may be expensive. Use trusted rules,
 batch writes and benchmark before placing updates on a frame-critical path.
 There is no persistence or network server.
+
+## Performance
+
+Run `cargo bench --locked --bench scale` for the 100,000-player workload.
+See [benchmark results and methodology](BENCHMARK.md) for the cost of joins,
+view reads and single-player updates.

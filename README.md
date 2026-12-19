@@ -4,6 +4,22 @@ Each engine owns one in-memory world. Download the artifact for your platform fr
 
 Every push, pull request and manual run builds the CLI, C shared library and Godot extension for Linux x86-64, Windows x86-64 and macOS Apple Silicon. Builds are unsigned.
 
+## Python
+
+Install from the repository root with `python -m pip install .` and a stable Rust
+toolchain, or use a [prebuilt wheel](https://github.com/resinten/mud-engine/actions/workflows/python.yml).
+
+```python
+from resinten_mud import Engine
+
+world = Engine()
+changes = world.apply(['Player("tom")', 'CanPlay(p) :- Player(p)'])
+assert world.exists('Player("tom")')
+assert world.query("CanPlay(name)") == [{"name": "tom"}]
+```
+
+See the [Python API](python/README.md) and [release guide](python/RELEASING.md).
+
 ## Play the Godot example
 
 [Last Light](examples/last_light) is a short point-and-click game. Hover

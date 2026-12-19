@@ -1,0 +1,23 @@
+[build-system]
+requires = ["maturin>=1.12,<2"]
+build-backend = "maturin"
+
+[project]
+name = "resinten-mud"
+dynamic = ["version"]
+description = "An embedded Rust Datalog engine with incremental views, transactions, and checkpoints"
+readme = "python/README.md"
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Games/Entertainment :: Role-Playing",
+]
+
+[tool.maturin]
+manifest-path = "python/Cargo.toml"
+python-source = "python"
+module-name = "resinten_mud._native"
+locked = true
+strip = true

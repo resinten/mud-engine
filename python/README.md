@@ -1,0 +1,61 @@
+# resinten-mud
+
+An in-process Rust rules engine for Python. Define facts and positive Datalog
+rules at runtime. Each transaction returns the changes to both base facts and
+derived views. Indexed joins and incremental view maintenance support recursive
+rules, deletion and multiple proofs of the same fact.
+
+## Quick start
+
+Install the wheel for your platform with pip. Prebuilt wheels target standard
+CPython 3.10+ on Linux x86-64, Windows x86-64 and Apple Silicon macOS. Building
+from source also requires a stable Rust toolchain.
+
+```python
+from resinten_mud import Engine
+
+world = Engine()
+delta = world.apply([
+    'Player("tom")',
+    'At("tom", "hall")',
+    'Exit("hall", "garden")',
+    'CanGo(p,d) :- Player(p), At(p,r), Exit(r,d)',
+])
+assert len(delta["added"]) == 4
+assert world.exists('Player("tom")')
+assert world.query('CanGo("tom", destination)') == [{"destination": "garden"}]
+
+world.save("world.mud")
+changes = world.execute('-Exit("hall", "garden")')
+assert len(changes["removed"]) == 2
+assert not world.exists('CanGo("tom", _)')
+Engine.verify("world.mud")
+world.load("world.mud")
+```
+
+## API
+
+* `Engine()` creates an independent world. Serialize access to the same instance.
+* `execute(command)` returns the complete response as a Python dictionary.
+  Plain facts add a row, a leading minus retracts it. The first use fixes
+  arity. Identical rows are unique. Strings use JSON quotes, numbers are
+  signed 64-bit integers, names are variables and `_` is a wildcard.
+* `apply(changes)` commits a list or tuple of facts and rules atomically.
+  It returns `added` and `removed` lists of dictionaries with `table` and `row`.
+  For manual transactions use `execute("begin")`, `execute("commit")` or
+  `execute("rollback")`. Check `in_transaction` to see if one is open.
+* `query(pattern)` accepts an optional leading question mark and returns
+  distinct bindings. A true ground query returns `[{}]`. Use `exists(pattern)`
+  for a boolean. Queries see the last committed state.
+* `tables(prefix="")` returns table names, arities and counts. `rules(prefix="")`
+  returns rule definitions, filtered by the head predicate.
+* `save(path)`, `load(path)` and `Engine.verify(path)` use the same binary
+  checkpoints as the Rust executable and Godot extension. Paths can be
+  strings or pathlib paths. Loads replace the world only on success.
+* Engine errors raise `EngineError`, a subclass of `ValueError`. A failed
+  command aborts the current transaction. Calling `apply` during a manual
+  transaction raises without disturbing the existing batch.
+
+Pass trusted commands and checkpoints only. Commands include file operations,
+and queries with large intermediate results can consume substantial memory.
+The module has no Python runtime dependencies or debug listener.

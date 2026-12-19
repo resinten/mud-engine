@@ -6,3 +6,7 @@
 /examples/last_light/.godot/
 /examples/last_light/addons/mud/bin/
 /examples/last_light/*.import
+/python/target/
+__pycache__/
+*.whl
+/dist-python/

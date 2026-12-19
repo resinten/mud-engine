@@ -29,7 +29,8 @@ jobs:
       - uses: PyO3/maturin-action@v1
         with:
           manylinux: '2_28'
-          args: build --release --locked --out wheels
+          command: build
+          args: --release --locked --out wheels
       - name: Install and test the stable ABI wheel on Python 3.10
         shell: bash
         run: |

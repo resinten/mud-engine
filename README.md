@@ -4,6 +4,11 @@ Each engine owns one in-memory world. Download the artifact for your platform fr
 
 Every push, pull request and manual run builds the CLI, C shared library and Godot extension for Linux x86-64, Windows x86-64 and macOS Apple Silicon. Builds are unsigned.
 
+## Start here
+
+- **[Building a game with the MUD engine](docs/game-development.md)** walks through the sea chest puzzle, from modeling permissions to keeping the UI in sync.
+- **[Instructions for coding agents](docs/agent-integration.md)** is a reusable integration brief for games and other applications, with a worked document-review example and acceptance checklist.
+
 ## Python
 
 Install from the repository root with `python -m pip install .` and a stable Rust

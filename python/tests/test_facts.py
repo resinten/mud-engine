@@ -37,6 +37,42 @@ class TestFacts(unittest.TestCase):
         self.assertTrue(e.contains("Flag"))
         self.assertTrue(e.exists("Flag()"))
 
+    def test_last_command_wins_before_consolidation(self):
+        # The unrelated swap forces a mixed commit even if the repeated
+        # assertion ends up unchanged. A later deletion detects stale counts.
+        for initial in (False, True):
+            for final in (False, True):
+                with self.subTest(initial=initial, final=final):
+                    e = Engine()
+                    e.apply(["Out(x) :- A(x)", "Old(0)"] + (["A(1)"] if initial else []))
+                    e.subscribe(["Out"])
+                    out = [{"table": "Out", "row": [1]}]
+                    commands = ["-A(1)", "+A(1)"] if final else ["+A(1)", "-A(1)"]
+                    delta = e.apply([commands[0], "-Old(0)", "New(0)", commands[1]])
+                    self.assertEqual(delta, {
+                        "added": out if final and not initial else [],
+                        "removed": out if initial and not final else [],
+                    })
+                    self.assertEqual(e.contains("A", 1), final)
+                    self.assertEqual(e.contains("Out", 1), final)
+                    self.assertEqual(e.execute("-A(1)")["removed"], out if final else [])
+
+    def test_assertion_order_with_an_independent_rule_proof(self):
+        e = self.e
+        e.apply(["Grant(1)", "Access(x) :- Grant(x)", "Out(x) :- Access(x)"])
+        e.subscribe(["Out"])
+        out = [{"table": "Out", "row": [1]}]
+        # A tuple in both lists is asserted, even as its rule proof disappears.
+        access = ("Access", 1)
+        self.assertEqual(e.apply_facts(add=[access], remove=[access, ("Grant", 1)]), EMPTY)
+        self.assertTrue(e.contains("Out", 1))
+        # The last textual operation removes only the assertion. Grant still
+        # supplies one proof, which must disappear exactly once on deletion.
+        self.assertEqual(e.apply(["+Access(1)", "Grant(1)", "-Access(1)"]), EMPTY)
+        self.assertTrue(e.contains("Out", 1))
+        self.assertEqual(e.execute("-Grant(1)"), {"added": [], "removed": out})
+        self.assertFalse(e.contains("Access", 1))
+
     def test_invalid_input_is_atomic(self):
         e = self.e
         e.execute("Keep(1)")

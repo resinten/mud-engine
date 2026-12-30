@@ -229,8 +229,13 @@ LD_LIBRARY_PATH=target/release ./client
 
 ## Incremental view maintenance
 
-Transactions stage the last operation for each fact and rule. At commit,
-each visible insertion or deletion drives the matching rule body positions.
+Transactions stage the last operation for each fact and rule. For example,
+`+A(1)` followed by `-A(1)` leaves no direct assertion, while the reverse
+order leaves one. A rule may still derive the same row. Structured
+`apply_facts` batches have separate lists, so a fact in both lists ends up
+asserted. The engine resolves these choices before propagating changes.
+
+At commit, each visible insertion or deletion drives the matching rule body positions.
 Every table indexes the rules that read it, including each occurrence in
 a self-join. A second index narrows the search for surviving proofs after
 deletion to rules that produce that table. Both indexes update on rule
@@ -257,6 +262,15 @@ Only the last lost support triggers a retraction. A direct assertion counts
 once, even if repeated. Each matching combination of body rows contributes
 one proof, including matches that differ only in anonymous columns. The
 engine stores an extra counter only for rows with multiple supports.
+
+When a fact batch mixes additions and removals, the engine combines proof
+changes for each eligible view row before updating its indexes and consumers.
+For example, if `Owner(7)` and `Shared(7)` both imply `Access(7)`, replacing
+one with the other in a single commit leaves `Access(7)` in place. Separate
+commits still expose each transition. This optimization is automatic.
+It applies to acyclic views that do not feed a cycle. Recursive tables,
+their inputs and transactions containing rule commands keep the existing
+propagation order. See the [delta consolidation benchmark](BENCHMARK.md#delta-consolidation).
 
 Recursive tables use delete/rederive (DRed) so a cycle cannot sustain
 itself after losing its last outside proof. The engine detects cycles

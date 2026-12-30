@@ -90,3 +90,34 @@ fn parallel_and_serial_agree_on_cycles_alternative_proofs_and_rule_edits() {
         }
     }
 }
+
+#[test]
+fn mixed_commit_joins_two_derived_inputs_across_wave_boundaries() {
+    let mut e = Engine::with_threads(3).unwrap();
+    e.subscribe(vec!["Out".into()]).unwrap();
+    for rule in [
+        "L(x) :- Left(x)",
+        "R(x) :- Right(x)",
+        "Out(x) :- L(x), R(x)",
+        "Out(x) :- Backup(x)",
+    ] {
+        e.execute(rule).unwrap();
+    }
+    let side = |name: &str| {
+        (0..4200)
+            .map(|x| Fact(name.into(), vec![Int(x)]))
+            .collect::<Vec<_>>()
+    };
+    let backup = || side("Backup");
+    let both = || side("Left").into_iter().chain(side("Right")).collect();
+    let first = e.apply_facts(backup(), vec![]).unwrap();
+    let empty = json!({"added": [], "removed": []});
+    // 8,400 distinct derived inputs span the 8,192-row wave and a tail.
+    assert_eq!(e.apply_facts(both(), backup()).unwrap(), empty);
+    assert_eq!(e.apply_facts(backup(), both()).unwrap(), empty);
+    assert_eq!(e.apply_facts(both(), backup()).unwrap(), empty);
+    // Removing just one partner must consume exactly one proof per key.
+    let lost = e.apply_facts(side("Unrelated"), side("Left")).unwrap();
+    assert_eq!(lost["removed"], first["added"]);
+    assert!(!e.exists("Out(_)").unwrap());
+}

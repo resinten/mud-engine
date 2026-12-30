@@ -5,10 +5,10 @@ use super::*;
 impl Table {
     // The first support is implicit in rows. A fact assertion is one support
     // just like a rule proof. Only overlapping supports need another entry.
-    pub(super) fn gain(&mut self, row: &Row) -> bool {
+    pub(super) fn gain(&mut self, row: &Row, n: usize) -> bool {
         if let Some(shared) = self.rows.get(row) {
             if !self.recursive {
-                *self.extra.entry(shared.clone()).or_default() += 1;
+                *self.extra.entry(shared.clone()).or_default() += n;
             }
             return false;
         }
@@ -17,26 +17,39 @@ impl Table {
             .get(row)
             .cloned()
             .unwrap_or_else(|| Arc::new(row.clone()));
+        if n > 1 {
+            debug_assert!(!self.recursive);
+            self.extra.insert(shared.clone(), n - 1);
+        }
         self.index_row(shared)
     }
 
-    pub(super) fn lose(&mut self, row: &Row) -> bool {
+    pub(super) fn lose(&mut self, row: &Row, n: usize) -> bool {
         if self.recursive {
             return !self.facts.contains(row) && self.rows.contains(row);
         }
         if let Some(count) = self.extra.get_mut(row) {
-            *count -= 1;
+            if n > *count {
+                debug_assert_eq!(n - 1, *count);
+                self.extra.remove(row);
+                return true;
+            }
+            *count -= n;
             if *count == 0 {
                 self.extra.remove(row);
             }
             return false;
         }
+        debug_assert_eq!(n, 1);
         self.rows.contains(row)
     }
 }
 
 // Iterative Kosaraju traversal. Rule chains are user-defined and can be deep.
-fn recursive_tables(rules: &Map<Rule, Arc<Plan>>) -> HashSet<&str> {
+fn classify<'a>(
+    rules: &'a Map<Rule, Arc<Plan>>,
+    tables: &mut Map<String, Table>,
+) -> HashSet<&'a str> {
     let mut forward: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
     for plan in rules.values() {
@@ -65,7 +78,7 @@ fn recursive_tables(rules: &Map<Rule, Arc<Plan>>) -> HashSet<&str> {
 
     seen.clear();
     let mut recursive = HashSet::new();
-    for start in order.into_iter().rev() {
+    for &start in order.iter().rev() {
         if !seen.insert(start) {
             continue;
         }
@@ -85,6 +98,26 @@ fn recursive_tables(rules: &Map<Rule, Arc<Plan>>) -> HashSet<&str> {
             recursive.extend(component);
         }
     }
+    // DFS postorder visits each acyclic consumer before its inputs. A
+    // missing height propagates back from cycles: their inputs must finish
+    // both DRed phases before we settle the acyclic suffix of the graph.
+    for table in tables.values_mut() {
+        table.height = None;
+    }
+    for name in order {
+        if recursive.contains(name) {
+            continue;
+        }
+        let height = forward
+            .get(name)
+            .into_iter()
+            .flatten()
+            .try_fold(0, |h, &out| Some(h.max(tables[out].height? + 1)));
+        let table = tables.get_mut(name).unwrap();
+        if !table.producers.is_empty() {
+            table.height = height;
+        }
+    }
     recursive
 }
 
@@ -93,7 +126,7 @@ impl Store {
     // under the old classification, then classify the final fixed point.
     // Counts never decide whether a previously invisible insertion is visible.
     pub(crate) fn refresh_supports(&mut self, loading: bool) {
-        let recursive = recursive_tables(&self.rules);
+        let recursive = classify(&self.rules, &mut self.tables);
         let mut rebuild = Vec::new();
         for (name, table) in &mut self.tables {
             let was_recursive = table.recursive;

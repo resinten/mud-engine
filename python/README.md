@@ -72,6 +72,11 @@ engine.subscribe_all()
   and floats are rejected. Use `("Flag",)` for zero fields. The entire batch
   is atomic. Duplicate rows collapse and removals run first, so a row in
   both lists ends up present. Finish any manual transaction first.
+* Use `apply(["+A(1)", "-A(1)"])` for an ordered command stream. The last
+  command for each fact determines its assertion. A rule can still derive
+  the row. When moving a grant from ownership to sharing, send the old and
+  new facts together in one `apply_facts` or `apply` call. Eligible views
+  automatically combine gains and losses within that commit.
 * `contains(table, *values)` checks a complete committed row in the hash set.
   An unknown table returns `False`. A wrong field count on a known table
   raises `EngineError`. For patterns, `exists` uses direct membership for

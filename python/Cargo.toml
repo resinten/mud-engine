@@ -1,6 +1,6 @@
 [package]
 name = "resinten-mud"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 publish = false
 
@@ -12,3 +12,6 @@ crate-type = ["cdylib"]
 mud = { path = "..", default-features = false }
 serde_json = "1"
 pyo3 = { version = "0.28", features = ["abi3-py310"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rustversion = "1"

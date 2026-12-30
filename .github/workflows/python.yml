@@ -26,11 +26,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+      - name: Use a Rust toolchain with the LLVM Mach-O alignment fix
+        if: runner.os == 'macOS'
+        run: |
+          rustup toolchain install stable --profile minimal
+          echo 'RUSTUP_TOOLCHAIN=stable' >> "$GITHUB_ENV"
+          rustc +stable -Vv
+          xcrun --show-sdk-version
       - uses: PyO3/maturin-action@v1
         with:
           manylinux: '2_28'
           command: build
           args: --release --locked --out wheels
+      - name: Check the packaged Mach-O string pool before import
+        if: runner.os == 'macOS'
+        run: python python/tests/check_macos_wheel.py wheels/*.whl
       - name: Install and test the stable ABI wheel on Python 3.10
         shell: bash
         run: |
@@ -50,8 +60,29 @@ jobs:
           path: wheels/*.whl
           if-no-files-found: error
 
+  macos-source:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Reproduce a local pip build with the minimum supported macOS Rust toolchain
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          rustc -Vv
+          xcrun --show-sdk-version
+          python -m pip wheel --no-deps --no-cache-dir . -w wheels
+          python python/tests/check_macos_wheel.py wheels/*.whl
+          python -m pip install --no-index wheels/*.whl
+          python -m unittest discover -s python/tests -v
+
   package:
-    needs: wheels
+    needs: [wheels, macos-source]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

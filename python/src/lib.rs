@@ -1,4 +1,10 @@
 //! Native bindings for the same engine used by the CLI and Godot.
+// Rust 1.98 backported LLVM #203680 to rust-objcopy. Keep the normal
+// maturin strip pass so it also realigns output from affected Apple linkers.
+#[cfg(target_os = "macos")]
+#[rustversion::before(1.98)]
+compile_error!("macOS Python wheels require Rust 1.98+ for Mach-O alignment. Run rustup update stable and build with RUSTUP_TOOLCHAIN=stable.");
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};

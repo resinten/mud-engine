@@ -43,3 +43,13 @@ python -m unittest discover -s python/tests -v
 The Python crate has its own lockfile and links the core without the
 terminal or debug server. Changes to core dependencies may require updating
 both lockfiles. The CLI and Godot build remain independent of Python.
+
+## macOS native loader check
+
+The macOS pipeline checks the final wheel's `LC_SYMTAB.stroff` for
+8-byte alignment before importing it. Older macOS loaders can accept
+misaligned offsets, so an import test on its own is insufficient.
+The source-build job also tests pip with the minimum macOS Rust version
+on a separate runner. To inspect one thin ARM64 or x86-64 wheel locally,
+run `python python/tests/check_macos_wheel.py path/to/package.whl`.
+If adding universal2 builds, extend this check to cover each slice first.

@@ -59,3 +59,23 @@ world.load("world.mud")
 Pass trusted commands and checkpoints only. Commands include file operations,
 and queries with large intermediate results can consume substantial memory.
 The module has no Python runtime dependencies or debug listener.
+
+## macOS build and import troubleshooting
+
+For source builds on macOS use the official rustup toolchain **Rust 1.98 or
+newer**. Prebuilt wheels do not need Rust. If pip succeeds but importing
+fails with `mis-aligned LINKEDIT string pool`, use the latest checked
+Apple Silicon wheel or rebuild from the updated repository root in a
+virtual environment:
+
+```sh
+rustup update stable
+RUSTUP_TOOLCHAIN=stable python -m pip install --no-cache-dir --force-reinstall .
+python -c 'import resinten_mud as m; print(m.__version__, m.Engine().tables())'
+```
+
+Keep the default strip setting. Rust's bundled binary rewriting tool
+received an [LLVM alignment fix](https://github.com/rust-lang/rust/pull/158410).
+Disabling stripping can leave the original linker's layout unchanged.
+If import still fails, report the exact loader error with `rustc -Vv`,
+`sw_vers`, `xcrun --show-sdk-version`, the Python version and CPU architecture.

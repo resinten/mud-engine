@@ -20,4 +20,5 @@ manifest-path = "python/Cargo.toml"
 python-source = "python"
 module-name = "resinten_mud._native"
 locked = true
+# On macOS the patched Rust strip pass aligns the Mach-O string pool (rust-lang/rust#158410).
 strip = true

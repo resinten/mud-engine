@@ -100,9 +100,15 @@ impl Table {
     }
 
     fn candidates(&self, terms: &[Term], b: &Binding) -> Option<&Bucket> {
+        self.bucket(|c| terms[c].bound(b))
+    }
+
+    // Shared by compiled joins and structured lookups. A partial composite
+    // key falls back to any other fully bound index, including single columns.
+    fn bucket(&self, bound: impl Fn(usize) -> Option<Id>) -> Option<&Bucket> {
         let mut best = &self.rows;
-        for (term, index) in terms.iter().zip(&self.indexes) {
-            if let Some(key) = term.bound(b) {
+        for (c, index) in self.indexes.iter().enumerate() {
+            if let Some(key) = bound(c) {
                 let bucket = index.get(&key)?;
                 if bucket.len() < best.len() {
                     best = bucket
@@ -111,7 +117,7 @@ impl Table {
         }
         if best.len() > 1 {
             for (columns, index) in &self.composites {
-                let key: Option<Row> = columns.iter().map(|&c| terms[c].bound(b)).collect();
+                let key: Option<Row> = columns.iter().map(|&c| bound(c)).collect();
                 if let Some(key) = key {
                     let bucket = index.get(&key)?;
                     if bucket.len() < best.len() {
@@ -121,6 +127,66 @@ impl Table {
             }
         }
         Some(best)
+    }
+
+    pub(super) fn project_many<'a>(
+        &self,
+        dict: &'a Dictionary,
+        patterns: &[Vec<Option<ScalarRef<'_>>>],
+    ) -> Vec<Vec<Vec<&'a Scalar>>> {
+        let mut key = vec![0; self.arity];
+        let mut outputs = Vec::with_capacity(self.arity);
+        let mut matches = Vec::new();
+        patterns
+            .iter()
+            .map(|pattern| {
+                outputs.clear();
+                for (c, field) in pattern.iter().enumerate() {
+                    if let Some(field) = field {
+                        let Some(id) = dict.lookup(field) else {
+                            return vec![];
+                        };
+                        key[c] = id;
+                    } else {
+                        outputs.push(c);
+                    }
+                }
+                if outputs.is_empty() {
+                    return if self.rows.contains(&key) {
+                        vec![vec![]]
+                    } else {
+                        vec![]
+                    };
+                }
+                let bound = |c: usize| pattern[c].as_ref().map(|_| key[c]);
+                let Some(bucket) = self.bucket(bound) else {
+                    return vec![];
+                };
+                matches.clear();
+                for row in bucket {
+                    if row
+                        .iter()
+                        .enumerate()
+                        .all(|(c, &v)| bound(c).is_none_or(|id| id == v))
+                    {
+                        matches.push(row);
+                    }
+                }
+                // Match query()'s canonical ordering without sorting allocated strings.
+                matches.sort_unstable_by(|a, b| {
+                    for &c in &outputs {
+                        if a[c] != b[c] {
+                            return dict.literal(a[c]).cmp(dict.literal(b[c]));
+                        }
+                    }
+                    std::cmp::Ordering::Equal
+                });
+                matches
+                    .iter()
+                    .map(|row| outputs.iter().map(|&c| dict.scalar(row[c])).collect())
+                    .collect()
+            })
+            .collect()
     }
 }
 

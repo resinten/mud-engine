@@ -1,12 +1,43 @@
 //! Native API. Keep the dictionary local to the world, never part of the wire format.
 use super::*;
-use std::collections::HashMap;
+use indexmap::IndexMap;
+use std::hash::{Hash, Hasher};
 
 /// Fact values are distinct by type, including e.g. 1 and "1".
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Scalar {
     Text(String),
     Int(i64),
+}
+
+/// Borrowed input for bulk lookups. No owned string per probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ScalarRef<'a> {
+    Text(&'a str),
+    Int(i64),
+}
+
+impl<'a> From<&'a Scalar> for ScalarRef<'a> {
+    fn from(value: &'a Scalar) -> Self {
+        match value {
+            Scalar::Text(s) => Self::Text(s),
+            Scalar::Int(n) => Self::Int(*n),
+        }
+    }
+}
+
+// The dictionary accepts both forms as keys. Equivalent values must hash
+// identically even if the representations change.
+impl Hash for Scalar {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        ScalarRef::from(self).hash(state);
+    }
+}
+
+impl indexmap::Equivalent<Scalar> for ScalarRef<'_> {
+    fn equivalent(&self, other: &Scalar) -> bool {
+        *self == ScalarRef::from(other)
+    }
 }
 
 impl Scalar {
@@ -28,31 +59,32 @@ pub(super) type Row = Vec<Id>;
 
 #[derive(Default)]
 pub(super) struct Dictionary {
-    ids: HashMap<Scalar, Id>,
-    // Cache the canonical spelling once per distinct value. This preserves
-    // legacy ordering and the binary V1 checkpoint format across ID assignments.
-    literals: Vec<String>,
+    // Append only: insertion positions are stable IDs. Keep both the typed
+    // value and canonical spelling for direct projection and V1 checkpoints.
+    symbols: IndexMap<Scalar, String>,
 }
 
 impl Dictionary {
     pub fn literal(&self, id: Id) -> &str {
-        &self.literals[id as usize]
+        &self.symbols[id as usize]
     }
 
-    pub fn lookup(&self, field: &Scalar) -> Option<Id> {
-        self.ids.get(field).copied()
+    pub fn scalar(&self, id: Id) -> &Scalar {
+        self.symbols.get_index(id as usize).unwrap().0
+    }
+
+    pub fn lookup(&self, field: &(impl Hash + indexmap::Equivalent<Scalar>)) -> Option<Id> {
+        self.symbols.get_index_of(field).map(|i| i as Id)
     }
 
     pub fn intern(&mut self, field: Scalar) -> Id {
-        let literals = &mut self.literals;
-        *self.ids.entry(field).or_insert_with_key(|v| {
-            let id = Id::try_from(literals.len()).expect("exhausted world symbol IDs");
-            literals.push(match v {
-                Scalar::Text(s) => serde_json::to_string(s).unwrap(),
-                Scalar::Int(n) => n.to_string(),
-            });
-            id
-        })
+        let entry = self.symbols.entry(field);
+        let id = Id::try_from(entry.index()).expect("exhausted world symbol IDs");
+        entry.or_insert_with_key(|v| match v {
+            Scalar::Text(s) => serde_json::to_string(s).unwrap(),
+            Scalar::Int(n) => n.to_string(),
+        });
+        id
     }
 
     pub fn lookup_row(&self, fields: &[Scalar]) -> Option<Row> {
@@ -130,6 +162,51 @@ impl Engine {
             .is_some_and(|row| t.rows.contains(&row)))
     }
 
+    fn batch_table<T>(&self, name: &str, inputs: &[Vec<T>]) -> Result<Option<&ivm::Table>> {
+        validate_name(name)?;
+        let table = self.live.tables.get(name);
+        if let Some(t) = table {
+            if inputs.iter().any(|row| row.len() != t.arity) {
+                return Err(format!("{name} expects {} arguments", t.arity));
+            }
+        }
+        Ok(table)
+    }
+
+    /// Test complete rows in input order, reusing one hash key for the batch.
+    pub fn contains_many(&self, table: &str, rows: &[Vec<ScalarRef<'_>>]) -> Result<Vec<bool>> {
+        let Some(t) = self.batch_table(table, rows)? else {
+            return Ok(vec![false; rows.len()]);
+        };
+        let mut key = Row::with_capacity(t.arity);
+        Ok(rows
+            .iter()
+            .map(|row| {
+                key.clear();
+                for field in row {
+                    let Some(id) = self.live.dict.lookup(field) else {
+                        return false;
+                    };
+                    key.push(id);
+                }
+                t.rows.contains(&key)
+            })
+            .collect())
+    }
+
+    /// Project the independent None columns in input column order. Each input
+    /// gets its own group of matches, borrowing values from the committed world.
+    pub fn query_many(
+        &self,
+        table: &str,
+        patterns: &[Vec<Option<ScalarRef<'_>>>],
+    ) -> Result<Vec<Vec<Vec<&Scalar>>>> {
+        let Some(t) = self.batch_table(table, patterns)? else {
+            return Ok(vec![Vec::new(); patterns.len()]);
+        };
+        Ok(t.project_many(&self.live.dict, patterns))
+    }
+
     /// Register a zero-based composite equality index, optionally before first use.
     pub fn create_index(&mut self, table: &str, mut columns: Vec<usize>) -> Result<()> {
         validate_name(table)?;
@@ -198,7 +275,6 @@ mod tests {
             vec![Fact("B".into(), vec![Scalar::Int(3), Scalar::Int(4)])],
         )
         .unwrap();
-        assert_eq!(e.live.dict.ids.len(), 2);
-        assert_eq!(e.live.dict.literals.len(), 2);
+        assert_eq!(e.live.dict.symbols.len(), 2);
     }
 }

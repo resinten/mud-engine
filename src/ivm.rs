@@ -1,4 +1,5 @@
 //! Incremental maintenance with support counts and recursive delete/rederive.
+mod compiled;
 mod delta;
 mod prepared;
 pub use prepared::PreparedQuery;
@@ -526,17 +527,19 @@ pub(super) struct Plan {
     head: Pattern,
     body: Vec<Pattern>,
     slots: usize,
+    anchors: Box<[compiled::Anchor]>,
 }
 impl Plan {
     fn new((head, body): &Rule, dict: &mut Dictionary) -> Self {
         let mut vars = Map::new();
         let mut intern = |s| Some(dict.intern(s));
         let head = Pattern::compile(head, &mut vars, &mut intern).unwrap();
-        let body = body
+        let body: Vec<_> = body
             .iter()
             .map(|a| Pattern::compile(a, &mut vars, &mut intern).unwrap())
             .collect();
         Self {
+            anchors: compiled::Anchor::compile(&body, vars.len()),
             head,
             body,
             slots: vars.len(),
@@ -718,10 +721,20 @@ impl Store {
         });
     }
 
+    fn derive_all(&self, plan: &Plan, emit: &mut impl FnMut(Tuple)) {
+        if plan.anchors.is_empty() {
+            self.derive(plan, Walk::Proofs, plan.empty(), emit);
+        } else {
+            plan.run(self, None, emit);
+        }
+    }
+
     fn propagate<'d>(&self, delta: &Tuple, changes: &'d Changes<'d>, emit: &mut impl FnMut(Tuple)) {
         for (plan, i) in self.tables[&delta.0].consumers.candidates(&delta.1) {
-            if let Some(b) = plan.body[*i].bind(plan.empty(), &delta.1) {
-                self.derive(plan, Walk::Delta(*i, changes), b, emit);
+            if !plan.anchors.is_empty() {
+                plan.run(self, Some((*i, &delta.1, changes)), emit);
+            } else if let Some(seed) = plan.body[*i].bind(plan.empty(), &delta.1) {
+                self.derive(plan, Walk::Delta(*i, changes), seed, emit);
             }
         }
     }
@@ -835,9 +848,7 @@ impl Store {
                 new_rules.push(rule);
             } else if let Some(plan) = self.uninstall_rule(&rule) {
                 changed_rules = true;
-                self.derive(&plan, Walk::Proofs, plan.empty(), &mut |a| {
-                    remove.push_back(a)
-                });
+                self.derive_all(&plan, &mut |a| remove.push_back(a));
             }
         }
         // Enumerate lost proofs before removing their last visible input.
@@ -906,9 +917,7 @@ impl Store {
         for rule in new_rules {
             if let Some(plan) = self.install_rule(rule) {
                 changed_rules = true;
-                self.derive(&plan, Walk::Proofs, plan.empty(), &mut |a| {
-                    insert.push_back(a)
-                });
+                self.derive_all(&plan, &mut |a| insert.push_back(a));
             }
         }
         // Recursive rederivation may need rows hidden by subscriptions.

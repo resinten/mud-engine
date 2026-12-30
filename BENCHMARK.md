@@ -351,3 +351,46 @@ entries at one proof, then 1,024 entries from two through eight proofs.
 Each holds a shared row pointer and a counter (16 KiB total on this host).
 This excludes table metadata, hash capacity, allocator overhead and
 temporary work queues. It is not an estimate of process memory.
+
+## Delta consolidation
+
+Use this script from the same checkout with each installed release wheel.
+Each invocation runs in a fresh process so peak resident memory can be
+measured independently on platforms with Python's `resource` module.
+
+```sh
+for overlap in 100 50 0; do
+    python python/benchmarks/deltas.py --overlap "$overlap"
+done
+```
+
+The initial world has 4,096 owners. Ownership and sharing both grant Access,
+which feeds six more views. Only the last view is subscribed. One commit
+replaces 1,024 owners with 1,024 shares. The next reverses the swap. At
+100% overlap the same keys keep access. At 0% every old key loses its last
+proof and every new key gains access. The script checks the delta sizes,
+reverse changes and restored view count. Timing includes Python conversion,
+commit and returned changes. Peak RSS includes setup, Python and the engine.
+
+These are medians across three interleaved runs per configuration on a
+shared Linux x86-64 machine with CPython 3.12 and one engine thread. Each
+run measures the median of 22 commits after a warm-up pair. The parent is
+`perf/mega-optimizations` at `0ba7254` (0.1.2.dev7). The new build is 0.1.2.dev8.
+
+| Overlap | Parent ms | Consolidated ms | Parent peak MiB | Consolidated peak MiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 100% | 33.61 | 4.09 | 21.1 | 21.1 |
+| 50% | 27.16 | 19.56 | 22.2 | 22.3 |
+| 0% | 33.39 | 29.11 | 24.1 | 24.3 |
+
+The full swap was about 8.2× faster in this workload. With no overlap the
+timings varied widely (25–44 ms on the new build), so the difference is
+inconclusive. Pending counts consume temporary space per distinct view
+row touched. Hashing can add overhead when few changes cancel.
+
+The Rust test `swap_retains_intermediate_rows_and_matches_immediate_propagation`
+compares the same swap with consolidation enabled and disabled. It holds
+references to all 7,168 affected Access and downstream rows. Immediate
+propagation removed and reinserted all 7,168. Consolidation replaced zero.
+Both paths emitted identical deltas for the swap and subsequent loss of
+the last proof with one and three threads.

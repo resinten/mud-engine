@@ -1,6 +1,8 @@
 //! Incremental maintenance with support counts and recursive delete/rederive.
+mod delta;
 mod support;
 use super::*;
+use delta::Pending;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -19,6 +21,8 @@ pub(super) struct Table {
     pub(super) facts: Set<Arc<Row>>,
     pub rows: Bucket,
     recursive: bool,
+    // Distance to the last consumer for views eligible for consolidation.
+    height: Option<usize>,
     extra: HashMap<Arc<Row>, usize>,
     indexes: Vec<HashMap<Id, Bucket>>,
     composites: Map<Vec<usize>, HashMap<Row, Bucket>>,
@@ -656,7 +660,7 @@ impl Store {
             .collect()
     }
 
-    fn derive(&self, plan: &Plan, walk: Walk<'_>, seed: Binding, queue: &mut VecDeque<Tuple>) {
+    fn derive(&self, plan: &Plan, walk: Walk<'_>, seed: Binding, emit: &mut impl FnMut(Tuple)) {
         self.visit(&plan.body, walk, seed, |b| {
             let row = plan
                 .head
@@ -664,15 +668,15 @@ impl Store {
                 .iter()
                 .map(|term| term.bound(b).expect("validated head"))
                 .collect();
-            queue.push_back(Tuple(plan.head.0.clone(), row));
+            emit(Tuple(plan.head.0.clone(), row));
             false
         });
     }
 
-    fn propagate<'d>(&self, delta: &Tuple, changes: &'d Changes<'d>, queue: &mut VecDeque<Tuple>) {
+    fn propagate<'d>(&self, delta: &Tuple, changes: &'d Changes<'d>, emit: &mut impl FnMut(Tuple)) {
         for (plan, i) in self.tables[&delta.0].consumers.candidates(&delta.1) {
             if let Some(b) = plan.body[*i].bind(plan.empty(), &delta.1) {
-                self.derive(plan, Walk::Delta(*i, changes), b, queue);
+                self.derive(plan, Walk::Delta(*i, changes), b, emit);
             }
         }
     }
@@ -681,31 +685,34 @@ impl Store {
     // queues. Only the caller mutates tables between waves.
     fn propagate_wave(
         &self,
-        pool: &rayon::ThreadPool,
+        pool: Option<&rayon::ThreadPool>,
         wave: &[Tuple],
-        queue: &mut VecDeque<Tuple>,
+        emit: &mut impl FnMut(Tuple),
     ) {
         let changes = Changes::Wave(wave, Default::default());
-        if wave.len() < PARALLEL_MIN {
+        if let [delta] = wave {
+            return self.propagate(delta, &Changes::One(delta), emit);
+        }
+        let Some(pool) = pool.filter(|_| wave.len() >= PARALLEL_MIN) else {
             for delta in wave {
-                self.propagate(delta, &changes, queue);
+                self.propagate(delta, &changes, emit);
             }
             return;
-        }
+        };
         let chunk = wave.len().div_ceil(pool.current_num_threads() * 4);
         let outputs: Vec<_> = pool.install(|| {
             wave.par_chunks(chunk)
                 .map(|part| {
-                    let mut local = VecDeque::new();
+                    let mut local = Vec::new();
                     for delta in part {
-                        self.propagate(delta, &changes, &mut local);
+                        self.propagate(delta, &changes, &mut |a| local.push(a));
                     }
                     local
                 })
                 .collect()
         });
-        for mut output in outputs {
-            queue.append(&mut output);
+        for output in outputs {
+            output.into_iter().for_each(&mut *emit);
         }
     }
 
@@ -769,6 +776,7 @@ impl Store {
                 }
             }
         }
+        let mut pending = Pending::new(self, &mut remove, &mut insert, batch.rules.is_empty());
         let mut changed_rules = false;
         let mut new_rules = vec![];
         for (rule, add) in batch.rules {
@@ -776,7 +784,9 @@ impl Store {
                 new_rules.push(rule);
             } else if let Some(plan) = self.uninstall_rule(&rule) {
                 changed_rules = true;
-                self.derive(&plan, Walk::Proofs, plan.empty(), &mut remove);
+                self.derive(&plan, Walk::Proofs, plan.empty(), &mut |a| {
+                    remove.push_back(a)
+                });
             }
         }
         // Enumerate lost proofs before removing their last visible input.
@@ -800,7 +810,7 @@ impl Store {
         let pool = settings.pool.as_ref().filter(|_| !self.rules.is_empty());
         // Consume every lost support before deduplicating visible changes.
         let retractable =
-            |store: &mut Store, a: &Tuple| store.tables.get_mut(&a.0).unwrap().lose(&a.1);
+            |store: &mut Store, a: &Tuple| store.tables.get_mut(&a.0).unwrap().lose(&a.1, 1);
         while !remove.is_empty() {
             if let Some(pool) = pool.filter(|_| remove.len() >= PARALLEL_MIN) {
                 // Deduplicate while every old input is still visible. Removing
@@ -810,14 +820,18 @@ impl Store {
                     .filter(|a| retractable(self, a))
                     .collect();
                 let wave: Vec<_> = distinct.into_iter().collect();
-                self.propagate_wave(pool, &wave, &mut remove);
+                self.propagate_wave(Some(pool), &wave, &mut |a| {
+                    pending.route(self, a, -1, &mut remove)
+                });
                 for a in wave {
                     retract(self, a);
                 }
             } else {
                 let a = remove.pop_front().unwrap();
                 if retractable(self, &a) {
-                    self.propagate(&a, &Changes::One(&a), &mut remove);
+                    self.propagate(&a, &Changes::One(&a), &mut |item| {
+                        pending.route(self, item, -1, &mut remove)
+                    });
                     retract(self, a);
                 }
             }
@@ -841,7 +855,9 @@ impl Store {
         for rule in new_rules {
             if let Some(plan) = self.install_rule(rule) {
                 changed_rules = true;
-                self.derive(&plan, Walk::Proofs, plan.empty(), &mut insert);
+                self.derive(&plan, Walk::Proofs, plan.empty(), &mut |a| {
+                    insert.push_back(a)
+                });
             }
         }
         // Recursive rederivation may need rows hidden by subscriptions.
@@ -861,18 +877,31 @@ impl Store {
                 // work even when their deltas go to different workers.
                 let wave: Vec<_> = insert
                     .drain(..insert.len().min(WAVE_MAX))
-                    .filter(|a| self.tables.get_mut(&a.0).unwrap().gain(&a.1))
+                    .filter(|a| self.tables.get_mut(&a.0).unwrap().gain(&a.1, 1))
                     .collect();
-                self.propagate_wave(pool, &wave, &mut insert);
+                self.propagate_wave(Some(pool), &wave, &mut |a| {
+                    pending.route(self, a, 1, &mut insert)
+                });
                 wave.into_iter().for_each(&mut record);
             } else {
                 let a = insert.pop_front().unwrap();
-                if self.tables.get_mut(&a.0).unwrap().gain(&a.1) {
-                    self.propagate(&a, &Changes::One(&a), &mut insert);
+                if self.tables.get_mut(&a.0).unwrap().gain(&a.1, 1) {
+                    self.propagate(&a, &Changes::One(&a), &mut |item| {
+                        pending.route(self, item, 1, &mut insert)
+                    });
                     record(a);
                 }
             }
         }
+        pending.flush(self, pool, |a, add| {
+            if visible(&a) {
+                if add {
+                    added.push(a);
+                } else {
+                    removed.insert(a);
+                }
+            }
+        });
         if changed_rules {
             self.refresh_supports(false);
         }

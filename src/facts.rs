@@ -55,7 +55,10 @@ impl Scalar {
 pub struct Fact(pub String, pub Vec<Scalar>);
 
 pub(super) type Id = u32;
-pub(super) type Row = Vec<Id>;
+// Four IDs fit in the space of a Vec header on 64-bit targets with
+// SmallVec's union layout. Arc<Row> still shares one row across indexes.
+// Wider rows spill transparently. Only the logical IDs enter a checkpoint.
+pub(super) type Row = smallvec::SmallVec<[Id; 4]>;
 
 #[derive(Default)]
 pub(super) struct Dictionary {
@@ -88,7 +91,11 @@ impl Dictionary {
     }
 
     pub fn lookup_row(&self, fields: &[Scalar]) -> Option<Row> {
-        fields.iter().map(|v| self.lookup(v)).collect()
+        let mut row = Row::with_capacity(fields.len());
+        for field in fields {
+            row.push(self.lookup(field)?);
+        }
+        Some(row)
     }
 }
 

@@ -721,3 +721,120 @@ Recording was slower than leaving profiling off in 9 of 12 and 12 of
 12 runs respectively. Each support mutation reads the clock twice while
 recording, and each rule evaluation updates statistics. Enable diagnostics
 for short intervals and turn them off when comparing production throughput.
+
+## Adaptive join order
+
+Each join starts by comparing the candidate counts for the first binding
+at each depth. The old planner kept that order for the entire walk. The
+adaptive planner reuses the winning probe and considers other remaining
+relations again when a later binding would scan more than eight candidates.
+Eight is an internal heuristic to limit planning overhead on narrow probes.
+Small differences can go unexamined. The estimate uses live table sizes
+and the smallest applicable single-column or composite bucket for each
+specific key. Residual filters and duplicate elimination can still reduce
+the actual result. There are no new persistent statistics or per-key caches.
+
+The original experiment predates compiled joins. To reproduce it, run
+the same bench on `0c1d18f` and on `103f8e3` with
+`benches/join_order.rs` and its Cargo.toml bench entry copied over. Run
+the selection microbenchmark only on the new revision. It includes a
+reference implementation of the old decision for the same bindings.
+
+```sh
+cargo bench --locked --bench join_order -- skew
+cargo bench --locked --bench join_order -- uniform
+cargo bench --locked --bench join_order -- wide
+cargo test --release --locked --lib measure_join_selection -- --ignored --nocapture
+```
+
+The rule is `Out(t,x,v) :- Request(t), Key(t,x), Left(t,x,v), Right(t,x,v)`.
+There are 32 tenants, 32 keys per tenant and a combined 66,560 Left and
+Right facts. Both sides have indexes on `(t,x)` and `(t,x,v)`. For each
+key, one value matches. In the skewed case the two sides alternate between
+1 and 64 candidates per key. Uniform always has 1 on the left and 64 on
+the right. Wide always has 32 and 33. Every run verifies the 1,024 outputs
+and their retractions.
+
+Request commits add 32 facts, each leaving 32 keys to explore. Key
+commits add 1,024 facts with both fields already bound. Updates measure
+adding and removing 1,024 extra indexed Left facts with Request absent.
+The engine runs on one thread with subscriptions empty. Each process
+uses one warm-up round and nine timed rounds per commit type.
+
+The following are medians of nine fresh processes per distribution and
+build, alternating which build ran first. Both release binaries ran on the
+same single CPU of a shared Linux x86-64 host. Each time cell shows
+`103f8e3` → adaptive in milliseconds. RSS is peak process memory in MiB
+from Linux `wait4`, including the initial data load.
+
+| Distribution | Initial load | Request commit | Key commit | Update pair | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Skew | 514.20 → 525.41 | 13.97 → 4.52 | 5.90 → 7.04 | 12.17 → 11.02 | 34.62 → 34.64 |
+| Uniform | 605.69 → 487.56 | 3.39 → 3.85 | 4.79 → 6.00 | 5.49 → 6.91 | 35.99 → 36.05 |
+| Wide | 595.51 → 474.20 | 12.59 → 14.40 | 15.96 → 15.98 | 12.88 → 12.04 | 34.24 → 34.12 |
+
+Every skewed Request run improved (9.66–19.12 ms before and 3.23–8.22 ms
+after). The median improvement was 3.09×. Key commits already know the
+key at the first probe and gain little from changing order. Stable fan-out
+offers less opportunity to save work, and checking alternative buckets
+can cost time. Uniform and wide Request medians were 13% and 14% slower.
+Other timings varied substantially and overlapped across builds. In
+particular this benchmark does not establish a general ingestion gain.
+
+The isolated selection test compares 32 successive keys at just the step
+where Left and Right compete. It counts the rows in the selected buckets
+and times selection plus index probes, excluding row iteration and output.
+Both sides have identical single-column counts. The composite index
+reveals the skew. Times below are medians of five pinned runs, each using
+11 samples of 4,096 batches. Absolute timings on this shared host varied.
+
+| Keys | First-binding candidates | Adaptive candidates | First-binding ns/key | Adaptive ns/key |
+| --- | ---: | ---: | ---: | ---: |
+| Always narrow on the left | 32 | 32 | 45.8 | 93.3 |
+| Alternating narrow side | 1,040 | 32 | 44.6 | 139.2 |
+
+The extra planning work pays off when it prevents a much larger scan.
+The threshold of eight is a starting point for application benchmarks.
+
+## Combined comparison
+
+The [comparison on PR #14](https://github.com/resinten/mud-engine/pull/14)
+covers main, the integration build and [rebased PR #24](https://github.com/resinten/mud-engine/pull/24).
+The rebased version applies the same threshold to compiled and general
+joins. For native measurements, use identical copies of `benches/join_order.rs`,
+`benches/rule_plans.rs` and `benches/common` in each checkout. Register any
+missing benches with `harness = false`. Use separate Cargo target directories.
+Build with `cargo bench --locked --bench join_order --bench rule_plans --no-run`
+and run the binaries directly, one process per distribution or mode.
+
+With separate release wheels installed in virtual environments, use the
+same Python script from this branch for all three builds. Choose an unused
+path for the baseline checkpoint.
+
+```sh
+main-env/bin/python python/benchmarks/combined.py base.mud --create
+main-env/bin/python python/benchmarks/combined.py base.mud
+mega-env/bin/python python/benchmarks/combined.py base.mud
+adaptive-env/bin/python python/benchmarks/combined.py base.mud
+```
+
+Each run times ingestion into a fresh world and then loads the same
+checkpoint into a second empty world. Sixteen tenants have 1,024 entities
+each. Every entity has four independent Watch facts, one Owner and one Ready
+fact. Each tenant has 256 Enabled facts. The 102,400 assertions imply
+16,384 Hit rows and 16,384 Out rows.
+
+- Visible changes retract and restore 1,024 owners.
+- Redundant changes remove and restore one of four proofs per entity.
+- Replacements swap one proof per entity in a mixed batch and reverse
+  the swap. Both changes leave Out intact.
+- Dispatch measures 1,024 insertions and removals affecting one of 256
+  unary rules in a separate engine with subscriptions disabled.
+- Membership measures 1,024 individual checks. The optional bulk API
+  appears as a separate result on builds supporting it.
+
+The script reports nanoseconds. Each repeated timing excludes one warm-up.
+The digest covers returned changes, cycle creation and retraction, the rule
+catalog and every final table. Compare digests at the same round count.
+For parallel correctness checks pass `--threads 2`. Leave profiling off for
+timings. Run all six build orders on the same CPU to reduce ordering effects.

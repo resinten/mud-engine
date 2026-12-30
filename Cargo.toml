@@ -55,6 +55,10 @@ name = "hashing"
 harness = false
 
 [[bench]]
+name = "join_order"
+harness = false
+
+[[bench]]
 name = "rule_plans"
 harness = false
 

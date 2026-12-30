@@ -247,6 +247,31 @@ your workload before running it on the rendering thread.
 
 Checkpoints are explicit. There is no automatic saving. The optional local debug server is disabled by default.
 
+## Experimental parallel commits
+
+```rust
+let mut world = mud::Engine::with_threads(2)?;
+assert_eq!(world.threads(), 2);
+```
+
+Rust `Engine::default()` and Python `Engine()` use one thread with no worker
+pool. Set a positive budget with `Engine::with_threads(n)` or Python
+`Engine(threads=n)`. Each engine with a larger budget owns a reusable Rayon
+pool of that size. A synchronous commit waits for the pool. Keep access to
+each engine serialized. The budget stays local to the instance across loads.
+
+During propagation the caller handles up to 8,192 pending changes at a
+time. Workers check joins against shared, read-only indexes after inserting
+a group of rows or before retracting it. The caller merges the resulting
+work and updates the indexes. Multiple workers can find the same proof,
+so the normal row uniqueness checks still apply. After deletion, workers
+can also check for surviving proofs. Groups below 128 rows run inline.
+Staging, initial evaluation of added or removed rules, index mutations,
+queries and result encoding remain serial.
+
+See [the parallel commit benchmark](BENCHMARK.md#parallel-commit-experiment)
+for measured tradeoffs and how to compare budgets.
+
 ## Performance
 
 The Rust and Python APIs expose `apply_facts` for atomic tuple batches,

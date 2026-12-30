@@ -83,10 +83,17 @@ struct Engine {
 #[pymethods]
 impl Engine {
     #[new]
-    fn new() -> Self {
-        Self {
-            world: mud::Engine::default(),
-        }
+    #[pyo3(signature=(threads=1))]
+    fn new(py: Python<'_>, threads: usize) -> PyResult<Self> {
+        let world = py
+            .detach(|| mud::Engine::with_threads(threads))
+            .map_err(EngineError::new_err)?;
+        Ok(Self { world })
+    }
+
+    #[getter]
+    fn threads(&self) -> usize {
+        self.world.threads()
     }
 
     #[getter]

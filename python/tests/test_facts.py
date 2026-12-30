@@ -119,3 +119,18 @@ class TestFacts(unittest.TestCase):
             with self.assertRaises(EngineError):
                 e.load(path)
             self.assertFalse(e.contains("A", 1, 2))
+
+    def test_commit_threads(self):
+        self.assertEqual(self.e.threads, 1)
+        with self.assertRaises(EngineError):
+            Engine(threads=0)
+        e = Engine(threads=2)
+        self.assertEqual(e.threads, 2)
+        e.subscribe(["Out"])
+        e.apply(["Out(x) :- A(x), B(x)", "Out(x) :- C(x)"])
+        facts = [(table, x) for x in range(500) for table in ("A", "B")]
+        delta = e.apply_facts(add=facts)
+        self.assertEqual(len(delta["added"]), 500)
+        self.assertEqual(e.apply_facts(add=[("C", x) for x in range(500)], remove=facts), EMPTY)
+        self.assertTrue(e.contains("Out", 499))
+        self.assertEqual(e.execute("-Out(x) :- C(x)")["removed"], delta["added"])

@@ -117,3 +117,92 @@ The indexed runs use `Watch[0,1,2]` and `Out[1,2]`. Indexing narrowed the
 tag query from 96 candidate rows to one. Maintaining the extra index on
 `Out` costs work on each update. Test the read/write mix you expect in
 production. Filtering output also changes how much data reaches Python.
+
+## Parallel commit experiment
+
+Compare one and several threads **with the same experimental wheel**.
+The [driver](python/benchmarks/propagation.py) creates a separate engine
+for each thread count, so allow enough RAM for multiple copies of the
+catalog. For a production-sized replay, use one process at a time with
+the same checkpoint and sequence of changes.
+
+```sh
+python python/benchmarks/propagation.py --threads 1 2 3
+python python/benchmarks/propagation.py --rows 500000 --rules 1 64 --batches 1024 8192 --threads 1 2 --api facts --output --repeats 9
+python python/benchmarks/propagation.py --rows 100000 --rules 256 --batches 128 2048 --threads 1 2 3
+```
+
+Each entity belongs to one group in `Catalog`. For every group number
+`k`, a separate rule derives `Out(x,k)` from `Active(x)`, `Catalog(x,g)`
+and `Policy(g,k)` with `k` fixed in the rule. Each active entity produces
+one output regardless of rule count. Increasing the number of rules makes
+the engine check more joins per change. Increasing the catalog size grows
+the index working set without increasing the number of matches.
+
+Each sample adds a random batch of distinct entities and retracts that
+same batch. All engines see identical changes. The driver rotates their
+order, skips one warm-up pair per batch size, and checks the view count
+and delta sizes after each commit. Times are medians in milliseconds.
+The pair column is the median of the sums, so it can differ from the sum
+of the two medians. Speedup divides the one-thread pair time by the
+selected budget's pair time. CPU ms includes all threads in the process.
+
+By default only the two synchronous `commit` calls are timed. Staging,
+setup and verification are excluded, and subscriptions are empty.
+`--api facts` times the complete `apply_facts` calls with prepared tuples.
+`--output` includes returning all changed `Out` rows to Python.
+
+### Measurements
+
+Linux x86-64, CPython 3.12, release wheel 0.1.2.dev2, three visible virtual
+CPUs with a quota of two CPU-seconds per second. Timings on this shared
+host vary. Three workers test oversubscription. The initial commit-only
+sweep used seven samples per configuration.
+
+| Catalog | Rules | Batch | 1 thread (ms) | 2 threads (ms) | 3 threads (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 1 | 1,024 | 11.47 | 14.16 | 13.32 |
+| 10,000 | 1 | 8,192 | 137.58 | 150.25 | 150.72 |
+| 10,000 | 64 | 1,024 | 76.00 | 64.48 | 70.40 |
+| 10,000 | 64 | 8,192 | 513.77 | 513.19 | 486.39 |
+| 100,000 | 1 | 1,024 | 11.06 | 11.96 | 10.87 |
+| 100,000 | 1 | 8,192 | 126.69 | 121.25 | 126.73 |
+| 100,000 | 64 | 1,024 | 64.24 | 49.83 | 46.29 |
+| 100,000 | 64 | 8,192 | 704.88 | 525.91 | 619.31 |
+
+The 32-row controls stayed on the serial path. Their timing differences
+reflect measurement variability. The largest 100,000-row case overlapped
+the start of a local build. A separate nine-sample repeat with no build
+running took 676.87, 487.43 and 664.47 ms for one, two and three threads.
+The two-thread run cut elapsed time by 28% while using 29% more CPU time
+(863.20 versus 671.46 CPU ms).
+
+With prepared `apply_facts` input and `Out` subscriptions, nine samples per
+configuration on 500,000 catalog rows gave the following pair times.
+
+| Rules | Batch | 1 thread (ms) | 2 threads (ms) | CPU ms, 1 thread | CPU ms, 2 threads |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,024 | 17.44 | 20.00 | 17.47 | 22.03 |
+| 1 | 8,192 | 236.80 | 250.84 | 236.81 | 283.23 |
+| 64 | 1,024 | 78.14 | 75.58 | 78.16 | 126.67 |
+| 64 | 8,192 | 671.06 | 792.74 | 670.07 | 1,284.53 |
+
+Two threads used more CPU time in every case here. At 64 rules and
+8,192 changes the median add time fell from 326 to 306 ms, but removal
+rose from 340 to 408 ms. This experiment changes both catalog size and
+API compared with the first sweep. It cannot isolate a cost for Python
+conversion or scheduling alone.
+
+With 256 rules, 100,000 rows, empty subscriptions and only `commit` timed,
+the seven-sample medians show where a second thread helped latency.
+
+| Batch | 1 thread (ms) | 2 threads (ms) | 3 threads (ms) | CPU ms, 1 thread | CPU ms, 2 threads |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 48.27 | 36.81 | 42.02 | 48.86 | 67.61 |
+| 2,048 | 518.76 | 469.58 | 488.53 | 518.45 | 903.77 |
+
+**Recommendation.** Keep one thread for low CPU cost or cheap rules.
+Try two for expensive joins if wall time is the priority. Compare adds and
+removals separately with the subscriptions used in production. A large
+transaction alone does not predict a win. These are synthetic runs and
+the worker threshold of 128 is experimental.

@@ -134,6 +134,35 @@ pub struct Engine {
     debugger: Option<debug::Server>,
 }
 impl Engine {
+    /// Configure the commit propagation budget. One (the default) runs inline.
+    /// Larger budgets create a private pool that survives checkpoint loads.
+    pub fn with_threads(threads: usize) -> Result<Self> {
+        if threads == 0 || threads > rayon::max_num_threads() {
+            return Err(format!(
+                "threads must be between 1 and {}",
+                rayon::max_num_threads()
+            ));
+        }
+        let mut engine = Self::default();
+        if threads > 1 {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("mud-commit-{i}"))
+                .build()
+                .map_err(|e| format!("creating commit workers: {e}"))?;
+            engine.settings.pool = Some(pool);
+        }
+        Ok(engine)
+    }
+
+    /// Maximum number of threads used to evaluate a propagation wave.
+    pub fn threads(&self) -> usize {
+        self.settings
+            .pool
+            .as_ref()
+            .map_or(1, rayon::ThreadPool::current_num_threads)
+    }
+
     pub fn in_transaction(&self) -> bool {
         self.batch.is_some()
     }

@@ -97,6 +97,33 @@ engine.subscribe_all()
 Run `python python/benchmarks/tenant.py` from the repository root using
 each installed wheel to compare commit and lookup timings.
 
+## Experimental commit threads
+
+```python
+from resinten_mud import Engine
+
+world = Engine(threads=2)
+assert world.threads == 2
+```
+
+The default is one thread. Larger values create a reusable native worker
+pool per engine for propagation and checking surviving proofs. Commits
+still block until all changes are visible. The Python binding releases the
+GIL during the Rust commit. Serialize calls on the same engine. If you use
+multiprocessing, create the engine inside the child process to avoid
+inheriting a pool across a fork. Loading a checkpoint keeps the local
+thread count.
+
+Start by comparing one and two threads. More join work per change can
+make parallel execution worthwhile. Index updates and Python result
+conversion remain serial. A larger stored world alone may make little
+difference. For a comparison that includes Python tuple input and output,
+run from the repository root with the experimental wheel installed.
+
+```sh
+python python/benchmarks/propagation.py --threads 1 2 4 --api facts --output
+```
+
 ## API
 
 * `Engine()` creates an independent world. Serialize access to the same instance.

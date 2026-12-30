@@ -69,6 +69,7 @@ fn validate_name(s: &str) -> Result<()> {
 
 #[derive(Default)]
 pub(super) struct Settings {
+    pub pool: Option<rayon::ThreadPool>,
     pub indexes: Map<String, Set<Vec<usize>>>,
     pub subscriptions: Option<Set<String>>,
 }

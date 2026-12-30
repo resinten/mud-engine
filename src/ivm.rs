@@ -1,7 +1,13 @@
 //! Delete/rederive (DRed) maintenance for positive, possibly recursive rules.
 use super::*;
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+
+// Keep small commits and narrow recursive tails on the caller. Bound
+// temporary batches even if the transaction contains millions of deltas.
+const PARALLEL_MIN: usize = 128;
+const WAVE_MAX: usize = 8192;
 
 type Rule = (Atom, Vec<Atom>);
 type Bucket = HashSet<Arc<Row>>;
@@ -447,6 +453,48 @@ impl Store {
         }
     }
 
+    // Workers share an immutable view of the indexes and own their output
+    // queues. Only the caller mutates tables between waves. A proof touching
+    // several deltas can be discovered more than once, just like a self-join.
+    fn propagate_wave(
+        &self,
+        pool: &rayon::ThreadPool,
+        wave: &[Tuple],
+        queue: &mut VecDeque<Tuple>,
+    ) {
+        if wave.len() < PARALLEL_MIN {
+            for delta in wave {
+                self.propagate(delta, queue);
+            }
+            return;
+        }
+        let chunk = wave.len().div_ceil(pool.current_num_threads() * 4);
+        let outputs: Vec<_> = pool.install(|| {
+            wave.par_chunks(chunk)
+                .map(|part| {
+                    let mut local = VecDeque::new();
+                    for delta in part {
+                        self.propagate(delta, &mut local);
+                    }
+                    local
+                })
+                .collect()
+        });
+        for mut output in outputs {
+            queue.append(&mut output);
+        }
+    }
+
+    fn supported(&self, a: &Tuple) -> bool {
+        self.rules.values().any(|plan| {
+            let head = &plan.head;
+            head.0 == a.0
+                && head
+                    .bind(plan.empty(), &a.1)
+                    .is_some_and(|seed| self.visit(&plan.body, None, seed, |_| true))
+        })
+    }
+
     fn encode(&self, mut rows: Vec<Tuple>) -> Value {
         let literal = |id: &Id| self.dict.literal(*id);
         rows.sort_unstable_by(|a, b| {
@@ -511,31 +559,47 @@ impl Store {
         // Enumerate lost proofs before removing their last visible input.
         // Even cyclic proofs disappear when their only root is removed.
         let mut removed = HashSet::new();
-        while let Some(a) = remove.pop_front() {
-            let table = &self.tables[&a.0];
-            if table.facts.contains(&a.1) || !table.rows.contains(&a.1) {
-                continue;
+        let pool = settings.pool.as_ref().filter(|_| !self.rules.is_empty());
+        let retractable = |store: &Store, a: &Tuple| {
+            let table = &store.tables[&a.0];
+            !table.facts.contains(&a.1) && table.rows.contains(&a.1)
+        };
+        while !remove.is_empty() {
+            if let Some(pool) = pool.filter(|_| remove.len() >= PARALLEL_MIN) {
+                // Deduplicate while every old input is still visible. Removing
+                // even one early could hide a lost proof from another worker.
+                let distinct: HashSet<_> = remove
+                    .drain(..remove.len().min(WAVE_MAX))
+                    .filter(|a| retractable(self, a))
+                    .collect();
+                let wave: Vec<_> = distinct.into_iter().collect();
+                self.propagate_wave(pool, &wave, &mut remove);
+                for a in wave {
+                    self.tables.get_mut(&a.0).unwrap().remove(&a.1);
+                    removed.insert(a);
+                }
+            } else {
+                let a = remove.pop_front().unwrap();
+                if retractable(self, &a) {
+                    self.propagate(&a, &mut remove);
+                    self.tables.get_mut(&a.0).unwrap().remove(&a.1);
+                    removed.insert(a);
+                }
             }
-            self.propagate(&a, &mut remove);
-            self.tables.get_mut(&a.0).unwrap().remove(&a.1);
-            removed.insert(a);
         }
 
-        // Check only overdeleted heads for surviving alternative proofs.
-        // Further consequences are restored by the insertion worklist.
-        for a in &removed {
-            for plan in self.rules.values() {
-                let head = &plan.head;
-                if head.0 != a.0 {
-                    continue;
-                }
-                if let Some(seed) = head.bind(plan.empty(), &a.1) {
-                    if self.visit(&plan.body, None, seed, |_| true) {
-                        insert.push_back(a.clone());
-                        break;
-                    }
-                }
-            }
+        // Only check surviving proofs after all overdeletions are complete.
+        if let Some(pool) = pool.filter(|_| removed.len() >= PARALLEL_MIN) {
+            let restored: Vec<_> = pool.install(|| {
+                removed
+                    .par_iter()
+                    .filter(|a| self.supported(a))
+                    .cloned()
+                    .collect()
+            });
+            insert.extend(restored);
+        } else {
+            insert.extend(removed.iter().filter(|a| self.supported(a)).cloned());
         }
         for rule in new_rules {
             let plan = Plan::new(&rule, &mut self.dict);
@@ -552,11 +616,27 @@ impl Store {
         };
         removed.retain(visible);
         let mut added = vec![];
-        while let Some(a) = insert.pop_front() {
-            if self.tables.get_mut(&a.0).unwrap().insert(&a.1) {
-                self.propagate(&a, &mut insert);
-                if visible(&a) && !removed.remove(&a) {
-                    added.push(a);
+        let pool = settings.pool.as_ref().filter(|_| !self.rules.is_empty());
+        let mut record = |a: Tuple| {
+            if visible(&a) && !removed.remove(&a) {
+                added.push(a);
+            }
+        };
+        while !insert.is_empty() {
+            if let Some(pool) = pool.filter(|_| insert.len() >= PARALLEL_MIN) {
+                // Publish the whole wave first so joins between two new rows
+                // work even when their deltas go to different workers.
+                let wave: Vec<_> = insert
+                    .drain(..insert.len().min(WAVE_MAX))
+                    .filter(|a| self.tables.get_mut(&a.0).unwrap().insert(&a.1))
+                    .collect();
+                self.propagate_wave(pool, &wave, &mut insert);
+                wave.into_iter().for_each(&mut record);
+            } else {
+                let a = insert.pop_front().unwrap();
+                if self.tables.get_mut(&a.0).unwrap().insert(&a.1) {
+                    self.propagate(&a, &mut insert);
+                    record(a);
                 }
             }
         }

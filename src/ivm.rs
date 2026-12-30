@@ -13,7 +13,11 @@ const PARALLEL_MIN: usize = 128;
 const WAVE_MAX: usize = 8192;
 
 type Rule = (Atom, Vec<Atom>);
-type Bucket = HashSet<Arc<Row>>;
+// Only interned IDs and tuples of IDs use the faster randomized hasher.
+// Raw text, user-supplied facts and table names retain their default hashers.
+type IdState = foldhash::fast::RandomState;
+type IdMap<K, V> = HashMap<K, V, IdState>;
+type Bucket = HashSet<Arc<Row>, IdState>;
 
 #[derive(Default)]
 pub(super) struct Table {
@@ -23,9 +27,9 @@ pub(super) struct Table {
     recursive: bool,
     // Distance to the last consumer for views eligible for consolidation.
     height: Option<usize>,
-    extra: HashMap<Arc<Row>, usize>,
-    indexes: Vec<HashMap<Id, Bucket>>,
-    composites: Map<Vec<usize>, HashMap<Row, Bucket>>,
+    extra: IdMap<Arc<Row>, usize>,
+    indexes: Vec<IdMap<Id, Bucket>>,
+    composites: Map<Vec<usize>, IdMap<Row, Bucket>>,
     // Share one immutable plan between the catalog and both dispatch indexes.
     // Each self-join occurrence is a distinct anchor for a delta.
     consumers: Dispatch<(Arc<Plan>, usize)>,
@@ -36,7 +40,7 @@ impl Table {
     pub(super) fn new(arity: usize) -> Self {
         Self {
             arity,
-            indexes: vec![HashMap::new(); arity],
+            indexes: (0..arity).map(|_| IdMap::default()).collect(),
             ..Self::default()
         }
     }
@@ -69,7 +73,7 @@ impl Table {
         if cols.len() == 1 || self.composites.contains_key(cols) {
             return;
         }
-        let mut index: HashMap<Row, Bucket> = HashMap::new();
+        let mut index: IdMap<Row, Bucket> = IdMap::default();
         for row in &self.rows {
             index
                 .entry(project(row, cols))
@@ -319,7 +323,7 @@ impl Pattern {
 // Variables (including repeated variables) are still checked by Pattern::bind.
 struct Dispatch<T> {
     unrestricted: Vec<T>,
-    groups: Map<Vec<usize>, HashMap<Row, Vec<T>>>,
+    groups: Map<Vec<usize>, IdMap<Row, Vec<T>>>,
 }
 
 impl<T> Default for Dispatch<T> {

@@ -206,3 +206,30 @@ Try two for expensive joins if wall time is the priority. Compare adds and
 removals separately with the subscriptions used in production. A large
 transaction alone does not predict a win. These are synthetic runs and
 the worker threshold of 128 is experimental.
+
+## Bulk reads from Python
+
+Run `python python/benchmarks/bulk.py --size 320 --batch 10000 --repeats 15`
+with the [bulk benchmark](python/benchmarks/bulk.py) and the branch wheel
+installed. The driver creates 102,400 `Watch` facts and 51,200 derived
+`Out` pairs. Half the tenant/entity combinations exist. Every individual
+tenant and entity is present, so misses exercise indexes too.
+
+The benchmark times 10,000 deterministic random probes. Membership uses
+the derived view. The lookup projects two columns of `Watch` using a
+composite index on the first two. Each hit returns two tuples. Both input
+tuples and Datalog queries are prepared before timing. The individual
+query baseline converts the returned dictionaries to equivalent tuples.
+The driver checks equality and alternates the order of the two methods.
+
+Local Linux x86-64, CPython 3.12, release wheel 0.1.2.dev3. Each entry
+is the median of three runs' median times on a shared machine.
+
+| Operation | Individual calls | One batch | Speedup |
+| --- | ---: | ---: | ---: |
+| Membership | 10.16 ms | 8.08 ms | 1.26× |
+| Two output columns | 50.40 ms | 14.46 ms | 3.48× |
+
+Membership already uses direct hash probes in both cases. Bulk queries
+also avoid parsing each query and building dictionaries. Returned data
+volume, key distribution and batch size will affect the savings.

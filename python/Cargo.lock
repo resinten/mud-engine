@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "resinten-mud"
-version = "0.1.2-dev.6"
+version = "0.1.2-dev.7"
 dependencies = [
  "mud",
  "pyo3",

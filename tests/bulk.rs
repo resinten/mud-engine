@@ -94,3 +94,90 @@ fn packed_lookups_match_single_column_indexes_on_skewed_mixed_keys() {
         reference.execute("?Out(x,k)").unwrap()
     );
 }
+
+#[test]
+fn column_batches_match_tuples_and_preserve_group_boundaries() {
+    use mud::Fact;
+    let mut e = Engine::default();
+    let mut reference = Engine::default();
+    for db in [&mut e, &mut reference] {
+        db.create_index("Watch", vec![0, 1]).unwrap();
+        db.execute("Out(t,v) :- Watch(t,k,v)").unwrap();
+        db.subscribe(vec!["Out".to_string()]).unwrap();
+    }
+    let columns = [
+        vec![Text("a"); 3],
+        vec![Int(5); 3],
+        vec![Int(9), Text("b"), Int(9)],
+    ];
+    let facts = || {
+        [Scalar::Int(9), Scalar::Text("b".into()), Scalar::Int(9)]
+            .into_iter()
+            .map(|v| {
+                Fact(
+                    "Watch".into(),
+                    vec![Scalar::Text("a".into()), Scalar::Int(5), v],
+                )
+            })
+            .collect()
+    };
+    for remove in [false, true] {
+        assert_eq!(
+            e.apply_columns(
+                "Watch",
+                Some(&columns),
+                remove.then_some(columns.as_slice())
+            )
+            .unwrap(),
+            reference
+                .apply_facts(facts(), if remove { facts() } else { vec![] })
+                .unwrap()
+        );
+    }
+    let (offsets, values) = e
+        .query_columns(
+            "Watch",
+            &[
+                Some(vec![Text("a"), Text("z"), Text("a")]),
+                Some(vec![Int(5); 3]),
+                None,
+            ],
+        )
+        .unwrap();
+    let expected = reference
+        .query_many("Watch", &[vec![Some(Text("a")), Some(Int(5)), None]])
+        .unwrap();
+    assert_eq!(offsets, [0, 2, 2, 4]);
+    assert_eq!(
+        values[0],
+        expected[0]
+            .iter()
+            .flatten()
+            .copied()
+            .cycle()
+            .take(4)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        e.apply_columns("Watch", None, Some(&columns)).unwrap(),
+        reference.apply_facts(vec![], facts()).unwrap()
+    );
+}
+
+#[test]
+fn column_validation_is_atomic_even_for_empty_batches() {
+    let mut e = Engine::default();
+    let cols = [vec![Int(1)], vec![Int(2)]];
+    e.apply_columns("R", Some(&cols), None).unwrap();
+    assert!(e
+        .apply_columns("R", Some(&[vec![], vec![Int(3)]]), Some(&cols))
+        .is_err());
+    assert!(e.apply_columns("R", Some(&[vec![]]), None).is_err());
+    assert!(e.apply_columns("S", Some(&[vec![]]), Some(&cols)).is_err());
+    assert!(e
+        .query_columns("R", &[Some(vec![]), Some(vec![Int(1)])])
+        .is_err());
+    e.execute("begin").unwrap();
+    assert!(e.apply_columns("R", None, Some(&cols)).is_err());
+    assert_eq!(e.query_columns("R", &[None, None]).unwrap().0, [0, 1]);
+}

@@ -5,6 +5,7 @@
 #[rustversion::before(1.98)]
 compile_error!("macOS Python wheels require Rust 1.98+ for Mach-O alignment. Run rustup update stable and build with RUSTUP_TOOLCHAIN=stable.");
 
+mod columns;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple};
@@ -413,6 +414,8 @@ impl Engine {
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Engine>()?;
     m.add_class::<PreparedQuery>()?;
+    m.add_function(wrap_pyfunction!(columns::_apply_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(columns::_query_columns, m)?)?;
     m.add("EngineError", m.py().get_type::<EngineError>())?;
     m.add(
         "__version__",

@@ -99,6 +99,14 @@ impl Dictionary {
     }
 }
 
+fn column_length(mut sizes: impl Iterator<Item = usize>) -> Result<usize> {
+    let n = sizes.next().unwrap_or(1);
+    if sizes.any(|len| len != n) {
+        return Err("columns must have equal lengths".into());
+    }
+    Ok(n)
+}
+
 fn validate_name(s: &str) -> Result<()> {
     if !variable(s) || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
         return Err(format!("invalid predicate name: {s:?}"));
@@ -150,6 +158,48 @@ impl Engine {
                 validate_name(&fact.0)?;
                 batch.declare(&self.live, &self.settings, &fact.0, fact.1.len())?;
                 batch.facts.insert(fact, adding);
+            }
+        }
+        Ok(self.live.commit(batch, &self.settings))
+    }
+
+    /// Apply equal-length typed columns for a single table in one transaction.
+    /// A present, zero-column batch represents one nullary fact.
+    pub fn apply_columns(
+        &mut self,
+        table: &str,
+        add: Option<&[Vec<ScalarRef<'_>>]>,
+        remove: Option<&[Vec<ScalarRef<'_>>]>,
+    ) -> Result<Value> {
+        if self.in_transaction() {
+            return Err("apply_columns requires no open transaction".into());
+        }
+        validate_name(table)?;
+        let mut batch = Batch::default();
+        let mut width = None;
+        for (columns, adding) in [(remove, false), (add, true)] {
+            let Some(columns) = columns else { continue };
+            let n = column_length(columns.iter().map(Vec::len))?;
+            if width
+                .replace(columns.len())
+                .is_some_and(|w| w != columns.len())
+            {
+                return Err("add and remove must have the same arity".into());
+            }
+            self.live.check_arity(table, columns.len())?;
+            if n == 0 {
+                continue;
+            }
+            batch.declare(&self.live, &self.settings, table, columns.len())?;
+            for i in 0..n {
+                let fields = columns
+                    .iter()
+                    .map(|c| match c[i] {
+                        ScalarRef::Text(s) => Scalar::Text(s.to_owned()),
+                        ScalarRef::Int(v) => Scalar::Int(v),
+                    })
+                    .collect();
+                batch.facts.insert(Fact(table.to_owned(), fields), adding);
             }
         }
         Ok(self.live.commit(batch, &self.settings))
@@ -211,7 +261,56 @@ impl Engine {
         let Some(t) = self.batch_table(table, patterns)? else {
             return Ok(vec![Vec::new(); patterns.len()]);
         };
-        Ok(t.project_many(&self.live.dict, patterns))
+        let mut groups = vec![Vec::new(); patterns.len()];
+        t.visit_matches(
+            &self.live.dict,
+            patterns.len(),
+            |i, c| patterns[i][c],
+            |i, outputs, rows| {
+                groups[i] = rows
+                    .iter()
+                    .map(|row| {
+                        outputs
+                            .iter()
+                            .map(|&c| self.live.dict.scalar(row[c]))
+                            .collect()
+                    })
+                    .collect();
+            },
+        );
+        Ok(groups)
+    }
+
+    /// Like query_many with one fixed projection. None projects a whole
+    /// column. All-unbound inputs request one full scan. The first return
+    /// value contains cumulative row offsets, including an initial zero.
+    pub fn query_columns<'a>(
+        &'a self,
+        table: &str,
+        columns: &[Option<Vec<ScalarRef<'_>>>],
+    ) -> Result<(Vec<usize>, Vec<Vec<&'a Scalar>>)> {
+        validate_name(table)?;
+        self.live.check_arity(table, columns.len())?;
+        let n = column_length(columns.iter().flatten().map(Vec::len))?;
+        let mut offsets = vec![0; n + 1];
+        let mut values = vec![Vec::new(); columns.iter().filter(|c| c.is_none()).count()];
+        if let Some(t) = self.live.tables.get(table) {
+            t.visit_matches(
+                &self.live.dict,
+                n,
+                |i, c| columns[c].as_ref().map(|col| col[i]),
+                |i, outputs, rows| {
+                    offsets[i + 1] = rows.len();
+                    for (column, &c) in values.iter_mut().zip(outputs) {
+                        column.extend(rows.iter().map(|row| self.live.dict.scalar(row[c])));
+                    }
+                },
+            );
+            for i in 0..n {
+                offsets[i + 1] += offsets[i];
+            }
+        }
+        Ok((offsets, values))
     }
 
     /// Register a zero-based composite equality index, optionally before first use.

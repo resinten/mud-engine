@@ -9,6 +9,7 @@ crate-type=["rlib","cdylib","staticlib"]
 
 [dependencies]
 indexmap = "2"
+smallvec = { version = "1.15", features = ["union"] }
 rayon = "1.11"
 serde_json="1"
 crc32fast = "1"
@@ -43,3 +44,7 @@ optional = true
 name = "mud"
 path = "src/main.rs"
 required-features = ["cli"]
+
+[[bench]]
+name = "rows"
+harness = false

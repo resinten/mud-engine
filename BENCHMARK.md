@@ -394,3 +394,77 @@ references to all 7,168 affected Access and downstream rows. Immediate
 propagation removed and reinserted all 7,168. Consolidation replaced zero.
 Both paths emitted identical deltas for the swap and subsequent loss of
 the last proof with one and three threads.
+
+## Compact rows
+
+Run one width per process to isolate peak resident memory. The first
+invocation times operations. The second counts allocation calls separately.
+
+```sh
+for width in 1 2 3 4 5 8; do
+    cargo bench --locked --bench rows -- "$width" 50000
+    cargo bench --locked --bench rows -- "$width" 50000 --count
+done
+```
+
+Each process adds 50,000 distinct integer facts to Source in one
+`apply_facts` call. A single rule copies every column to Mirror, producing
+100,000 visible rows in total. The first column is unique and later columns
+cycle through 64 values. The benchmark checks each Mirror row with
+`contains`, removes all source facts and verifies that Mirror is empty.
+It excludes input construction from timing, uses one thread, keeps the
+default per-column indexes and suppresses client deltas. For the nullary
+case use `cargo bench --locked --bench rows -- 0 1`.
+
+For the baseline, use a separate checkout of `perf/mega-optimizations`
+at `bb043ed`. Copy `benches/rows.rs` and the `[[bench]]` entry for `rows`
+from Cargo.toml into that checkout. Run the same commands in both trees.
+
+The compact version stores zero through four IDs inline using
+`SmallVec`. On this 64-bit host the row header still occupies 24 bytes.
+Indexes keep their existing shared pointers. Asserting an already derived
+row now shares that allocation too. This avoids needing a separate arena
+and handle lifetime tracking. Wider buffers are sized for the known column
+count. The public fact representation stays unchanged.
+
+### Allocation and memory results
+
+Values are parent → compact. Allocation figures are calls per source row
+for the entire operation, including derived work. The benchmark executable
+counts Rust allocator calls to allocate, zero-allocate and reallocate.
+Linux peak RSS includes the whole process and caller input buffers.
+
+| Columns | Add calls | Read calls | Remove calls | Peak RSS (MiB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 12.17 → 8.17 | 1 → 0 | 5 → 3 | 41.9 → 39.0 |
+| 2 | 12.19 → 8.19 | 1 → 0 | 5 → 3 | 44.7 → 41.6 |
+| 3 | 12.22 → 8.22 | 1 → 0 | 5 → 3 | 47.1 → 44.3 |
+| 4 | 12.24 → 8.24 | 1 → 0 | 5 → 3 | 49.4 → 46.3 |
+| 5 | 12.26 → 12.26 | 2 → 1 | 6 → 5 | 51.4 → 51.4 |
+| 8 | 12.33 → 12.33 | 2 → 1 | 6 → 5 | 60.1 → 60.1 |
+
+### Throughput
+
+Each cell shows parent → compact in thousands of source rows or probes
+per second. Throughput and peak RSS are medians of five interleaved runs
+per build on a shared Linux x86-64 host. Counts come from a separate run.
+
+| Columns | Add | Read | Remove |
+| ---: | ---: | ---: | ---: |
+| 1 | 221.0 → 237.6 | 540.6 → 722.5 | 139.4 → 166.1 |
+| 2 | 109.3 → 159.8 | 445.5 → 1012.8 | 109.8 → 140.5 |
+| 3 | 135.4 → 143.7 | 681.8 → 811.3 | 72.4 → 96.3 |
+| 4 | 112.9 → 120.2 | 651.0 → 614.7 | 83.6 → 95.7 |
+| 5 | 92.2 → 93.0 | 629.8 → 798.6 | 72.9 → 87.7 |
+| 8 | 71.9 → 77.3 | 610.4 → 500.6 | 62.5 → 51.2 |
+
+The clearest gains were fewer allocation calls and lower peak RSS for
+short rows. Timing varied substantially across runs. Four-column reads
+and eight-column reads and removals had lower medians on this host.
+Check these cases against representative data before extrapolating.
+
+In a second set of five runs per build pinned to one CPU with
+`taskset -c 1`, four-column read throughput changed direction (674.0 →
+720.2 thousand/s) while inserts fell (109.2 → 91.3 thousand/s).
+Eight-column reads and removals were again slower (588.3 → 551.4 and
+59.8 → 54.2 thousand/s). The peak memory results for both widths repeated.

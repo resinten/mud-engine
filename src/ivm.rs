@@ -133,7 +133,7 @@ impl Table {
         dict: &'a Dictionary,
         patterns: &[Vec<Option<ScalarRef<'_>>>],
     ) -> Vec<Vec<Vec<&'a Scalar>>> {
-        let mut key = vec![0; self.arity];
+        let mut key = Row::from_elem(0, self.arity);
         let mut outputs = Vec::with_capacity(self.arity);
         let mut matches = Vec::new();
         patterns
@@ -190,7 +190,9 @@ impl Table {
 }
 
 fn project(row: &[Id], cols: &[usize]) -> Row {
-    cols.iter().map(|&c| row[c]).collect()
+    let mut key = Row::with_capacity(cols.len());
+    key.extend(cols.iter().map(|&c| row[c]));
+    key
 }
 
 #[derive(Default)]
@@ -662,12 +664,13 @@ impl Store {
 
     fn derive(&self, plan: &Plan, walk: Walk<'_>, seed: Binding, emit: &mut impl FnMut(Tuple)) {
         self.visit(&plan.body, walk, seed, |b| {
-            let row = plan
-                .head
-                .1
-                .iter()
-                .map(|term| term.bound(b).expect("validated head"))
-                .collect();
+            let mut row = Row::with_capacity(plan.head.1.len());
+            row.extend(
+                plan.head
+                    .1
+                    .iter()
+                    .map(|term| term.bound(b).expect("validated head")),
+            );
             emit(Tuple(plan.head.0.clone(), row));
             false
         });
@@ -761,17 +764,23 @@ impl Store {
         let mut remove = VecDeque::new();
         let mut insert = VecDeque::new();
         for (Fact(name, fields), add) in batch.facts {
-            let facts = &mut self.tables.get_mut(&name).unwrap().facts;
+            let table = self.tables.get_mut(&name).unwrap();
             if add {
-                let row = fields
-                    .into_iter()
-                    .map(|s| self.dict.intern(s))
-                    .collect::<Row>();
-                if facts.insert(Arc::new(row.clone())) {
+                let mut row = Row::with_capacity(fields.len());
+                row.extend(fields.into_iter().map(|s| self.dict.intern(s)));
+                // A late assertion can reuse an already derived row. Skip the
+                // extra lookup for source tables with no producing rules.
+                let shared = if table.producers.is_empty() {
+                    None
+                } else {
+                    table.rows.get(&row).cloned()
+                };
+                let shared = shared.unwrap_or_else(|| Arc::new(Row::from_slice(&row)));
+                if table.facts.insert(shared) {
                     insert.push_back(Tuple(name, row))
                 }
             } else if let Some(row) = self.dict.lookup_row(&fields) {
-                if facts.remove(&row) {
+                if table.facts.remove(&row) {
                     remove.push_back(Tuple(name, row))
                 }
             }
@@ -915,6 +924,64 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_rows_share_storage_across_assertions_indexes_and_restore() {
+        #[cfg(target_pointer_width = "64")]
+        assert!(std::mem::size_of::<Row>() <= std::mem::size_of::<Vec<Id>>());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.mud");
+        for width in [0, 1, 2, 3, 4, 5, 8, 32] {
+            let mut e = Engine::default();
+            let cols = (0..width)
+                .map(|c| format!("c{c}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            e.execute(&format!("View({cols}) :- Source({cols})"))
+                .unwrap();
+            let fields: Vec<_> = (0..width)
+                .map(|c| match c % 2 {
+                    0 => Scalar::Int(c as i64),
+                    _ => Scalar::Text(c.to_string()),
+                })
+                .collect();
+            let fact = |name: &str| Fact(name.into(), fields.clone());
+            e.apply_facts(vec![fact("Source")], vec![]).unwrap();
+            // Add direct support to a row that is already visible, then
+            // backfill a composite index that can itself spill.
+            e.apply_facts(vec![fact("View")], vec![]).unwrap();
+            if width > 1 {
+                e.create_index("View", (0..width).collect()).unwrap();
+            }
+            let check = |e: &Engine| {
+                let t = &e.live.tables["View"];
+                let row = t.rows.iter().next().unwrap();
+                assert_eq!(row.spilled(), width > 4);
+                assert!(Arc::ptr_eq(row, t.facts.get(row).unwrap()));
+                assert_eq!(t.extra.get(row), Some(&1));
+                for (index, id) in t.indexes.iter().zip(row.iter()) {
+                    assert!(Arc::ptr_eq(row, index[id].get(row).unwrap()));
+                }
+                for index in t.composites.values() {
+                    let (key, bucket) = index.get_key_value(row.as_ref()).unwrap();
+                    assert_eq!(key.spilled(), width > 4);
+                    assert!(Arc::ptr_eq(row, bucket.get(row).unwrap()));
+                }
+                assert!(e.contains("View", &fields).unwrap());
+            };
+            check(&e);
+            e.save(&path).unwrap();
+            e.load(&path).unwrap();
+            check(&e);
+            e.apply_facts(vec![], vec![fact("Source")]).unwrap();
+            assert!(e.contains("View", &fields).unwrap());
+            e.apply_facts(vec![], vec![fact("View")]).unwrap();
+            let t = &e.live.tables["View"];
+            assert!(t.rows.is_empty() && t.extra.is_empty());
+            assert!(t.indexes.iter().all(HashMap::is_empty));
+            assert!(t.composites.values().all(HashMap::is_empty));
+        }
+    }
 
     #[test]
     fn literal_dispatch_filters_anchors_and_proofs_and_prunes_empty_buckets() {

@@ -16,7 +16,7 @@ impl Table {
             .facts
             .get(row)
             .cloned()
-            .unwrap_or_else(|| Arc::new(row.clone()));
+            .unwrap_or_else(|| Arc::new(Row::from_slice(row)));
         if n > 1 {
             debug_assert!(!self.recursive);
             self.extra.insert(shared.clone(), n - 1);

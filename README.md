@@ -249,8 +249,13 @@ change to the table. Existing rules benefit without any configuration or
 and [literal](BENCHMARK.md#literal-dispatch) benchmarks.
 
 Rows, index keys and variable bindings use world-local 32-bit IDs for typed
-values. Each relation has hash indexes on each column. Rust and Python
-callers can register additional composite indexes with `create_index`.
+values. Rows and composite keys with up to four IDs store them inline.
+Wider rows use a separate buffer automatically. The table and its indexes
+share the same stored row. This requires no API, rule or checkpoint changes.
+See the [row storage benchmark](BENCHMARK.md#compact-rows).
+
+Each relation has hash indexes on each column. Rust and Python callers
+can register additional composite indexes with `create_index`.
 Joins probe the smallest available bucket for the current bindings and check
 any remaining columns.
 A newly installed rule is evaluated against existing data.

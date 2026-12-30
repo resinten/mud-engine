@@ -5,9 +5,9 @@
 #[rustversion::before(1.98)]
 compile_error!("macOS Python wheels require Rust 1.98+ for Mach-O alignment. Run rustup update stable and build with RUSTUP_TOOLCHAIN=stable.");
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple};
 use pyo3::IntoPyObjectExt;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -41,6 +41,37 @@ fn convert(py: Python<'_>, value: Value) -> PyResult<Py<PyAny>> {
             Ok(dict.into_any().unbind())
         }
     }
+}
+
+fn scalar(value: Bound<'_, PyAny>) -> PyResult<mud::Scalar> {
+    if value.is_instance_of::<PyString>() {
+        Ok(mud::Scalar::Text(value.extract()?))
+    } else if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() {
+        Ok(mud::Scalar::Int(value.extract()?))
+    } else {
+        Err(PyTypeError::new_err(
+            "fact values must be strings or signed 64-bit integers",
+        ))
+    }
+}
+
+fn facts(rows: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<mud::Fact>> {
+    let Some(rows) = rows else {
+        return Ok(Vec::new());
+    };
+    rows.try_iter()?
+        .map(|item| {
+            let item = item?;
+            let mut row = item.cast::<PyTuple>()?.iter();
+            let name = row
+                .next()
+                .ok_or_else(|| PyTypeError::new_err("expected (table, *values)"))?;
+            Ok(mud::Fact(
+                name.extract()?,
+                row.map(scalar).collect::<PyResult<_>>()?,
+            ))
+        })
+        .collect()
 }
 
 /// One independent, in-memory MUD world.
@@ -106,6 +137,46 @@ impl Engine {
         convert(py, result)
     }
 
+    /// Atomically apply (table, *values) tuples. Removals precede additions.
+    #[pyo3(signature=(add=None, remove=None))]
+    fn apply_facts(
+        &mut self,
+        py: Python<'_>,
+        add: Option<&Bound<'_, PyAny>>,
+        remove: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (add, remove) = (facts(add)?, facts(remove)?);
+        let result = py
+            .detach(|| self.world.apply_facts(add, remove))
+            .map_err(EngineError::new_err)?;
+        convert(py, result)
+    }
+
+    /// Test one committed row directly, including derived rows.
+    #[pyo3(signature=(table, *values))]
+    fn contains(&self, table: &str, values: &Bound<'_, PyTuple>) -> PyResult<bool> {
+        let fields = values.iter().map(scalar).collect::<PyResult<Vec<_>>>()?;
+        self.world
+            .contains(table, &fields)
+            .map_err(EngineError::new_err)
+    }
+
+    /// Create a zero-based equality index for joins and queries.
+    fn create_index(&mut self, py: Python<'_>, table: &str, columns: Vec<usize>) -> PyResult<()> {
+        py.detach(|| self.world.create_index(table, columns))
+            .map_err(EngineError::new_err)
+    }
+
+    /// Replace the set of tables included in commit deltas.
+    fn subscribe(&mut self, tables: Vec<String>) -> PyResult<()> {
+        self.world.subscribe(tables).map_err(EngineError::new_err)
+    }
+
+    /// Restore the default of returning all commit deltas.
+    fn subscribe_all(&mut self) {
+        self.world.subscribe_all()
+    }
+
     /// Return distinct variable bindings for a query, with or without a leading '?'.
     fn query(&mut self, py: Python<'_>, pattern: &str) -> PyResult<Py<PyAny>> {
         convert(py, self.rows(py, pattern)?)
@@ -113,10 +184,8 @@ impl Engine {
 
     /// Test whether a pattern has at least one match, including ground queries.
     fn exists(&mut self, py: Python<'_>, pattern: &str) -> PyResult<bool> {
-        Ok(self
-            .rows(py, pattern)?
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty()))
+        py.detach(|| self.world.exists(pattern))
+            .map_err(EngineError::new_err)
     }
 
     #[pyo3(signature=(prefix=""))]
@@ -174,6 +243,9 @@ impl Engine {
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Engine>()?;
     m.add("EngineError", m.py().get_type::<EngineError>())?;
-    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add(
+        "__version__",
+        env!("CARGO_PKG_VERSION").replace("-dev.", ".dev"),
+    )?;
     Ok(())
 }

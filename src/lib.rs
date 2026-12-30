@@ -5,14 +5,16 @@ mod checkpoint;
 #[cfg(feature = "debug-server")]
 mod debug;
 pub use checkpoint::CheckpointFormat;
+mod facts;
+use facts::{Dictionary, Id, Row, Settings};
+pub use facts::{Fact, Scalar};
 mod ivm;
 use ivm::{Batch, Store};
 mod ffi;
 type Result<T> = std::result::Result<T, String>;
-type Row = Vec<String>;
-type Binding = Map<String, String>;
+
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
-struct Atom(String, Row);
+struct Atom(String, Vec<String>);
 impl Atom {
     fn render(&self) -> String {
         format!("{}({})", self.0, self.1.join(", "))
@@ -93,10 +95,30 @@ fn value(s: &str) -> Value {
     serde_json::from_str(s).expect("canonical literal")
 }
 impl Store {
+    fn query_body(&self, q: &str) -> Result<Vec<Atom>> {
+        let mut p = Parser(q);
+        let body = p.body()?;
+        p.end()?;
+        let mut arities = Map::new();
+        for a in &body {
+            self.check(a)?;
+            if arities
+                .insert(&a.0, a.1.len())
+                .is_some_and(|n| n != a.1.len())
+            {
+                return Err("inconsistent query arity".into());
+            }
+        }
+        Ok(body)
+    }
+
     fn check(&self, a: &Atom) -> Result<()> {
-        if let Some(t) = self.tables.get(&a.0) {
-            if t.arity != a.1.len() {
-                return Err(format!("{} expects {} arguments", a.0, t.arity));
+        self.check_arity(&a.0, a.1.len())
+    }
+    fn check_arity(&self, name: &str, arity: usize) -> Result<()> {
+        if let Some(t) = self.tables.get(name) {
+            if t.arity != arity {
+                return Err(format!("{} expects {} arguments", name, t.arity));
             }
         }
         Ok(())
@@ -106,6 +128,7 @@ impl Store {
 #[derive(Default)]
 pub struct Engine {
     live: Store,
+    settings: Settings,
     batch: Option<Batch>,
     #[cfg(feature = "debug-server")]
     debugger: Option<debug::Server>,
@@ -144,7 +167,7 @@ impl Engine {
                 if line == "rollback" {
                     return Ok(ok);
                 }
-                return Ok(self.live.commit(batch));
+                return Ok(self.live.commit(batch, &self.settings));
             }
             _ => {}
         }
@@ -172,36 +195,18 @@ impl Engine {
         }
         if cmd == "rules" {
             return Ok(
-                json!({"rules":self.live.rules.iter().filter(|(h,_)|h.0.starts_with(arg.trim())).map(|(h,b)|format!("{} :- {}",h.render(),b.iter().map(Atom::render).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>()}),
+                json!({"rules":self.live.rules.keys().filter(|(h,_)|h.0.starts_with(arg.trim())).map(|(h,b)|format!("{} :- {}",h.render(),b.iter().map(Atom::render).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>()}),
             );
         }
         if let Some(q) = line.strip_prefix('?') {
-            let mut p = Parser(q);
-            let body = p.body()?;
-            p.end()?;
-            let mut arities = Map::new();
-            for a in &body {
-                self.live.check(a)?;
-                if arities
-                    .insert(&a.0, a.1.len())
-                    .is_some_and(|n| n != a.1.len())
-                {
-                    return Err("inconsistent query arity".into());
-                }
-            }
-            let rows: Vec<Value> = self
-                .live
-                .join(&body)
-                .into_iter()
-                .map(|b| Value::Object(b.into_iter().map(|(k, v)| (k, value(&v))).collect()))
-                .collect();
-            return Ok(json!({"rows":rows}));
+            let body = self.live.query_body(q)?;
+            return Ok(json!({"rows":self.live.join(&body)}));
         }
         let delete = line.starts_with('-');
         let (head, body) = parse_statement(line.strip_prefix(['+', '-']).unwrap_or(line))?;
         let automatic = self.batch.is_none();
         let batch = self.batch.get_or_insert_with(Batch::default);
-        batch.stage(&self.live, head, body, !delete)?;
+        batch.stage(&self.live, &self.settings, head, body, !delete)?;
         if automatic {
             self.command("commit")
         } else {

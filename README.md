@@ -229,8 +229,11 @@ LD_LIBRARY_PATH=target/release ./client
 
 Transactions stage the last operation for each fact and rule. At commit,
 each visible insertion or deletion drives the matching rule body positions.
-Every relation has hash indexes on each column. Joins probe the smallest
-available bucket for the current bindings and check any remaining columns.
+Rows, index keys and variable bindings use world-local 32-bit IDs for typed
+values. Each relation has hash indexes on each column. Rust and Python
+callers can register additional composite indexes with `create_index`.
+Joins probe the smallest available bucket for the current bindings and check
+any remaining columns.
 A newly installed rule is evaluated against existing data.
 
 Deletions use delete/rederive (DRed). The engine temporarily removes affected
@@ -245,6 +248,12 @@ your workload before running it on the rendering thread.
 Checkpoints are explicit. There is no automatic saving. The optional local debug server is disabled by default.
 
 ## Performance
+
+The Rust and Python APIs expose `apply_facts` for atomic tuple batches,
+`contains` for direct membership tests and `subscribe` / `subscribe_all`
+to filter commit output. See the [tenant example](python/README.md#updating-and-querying-by-tenant-and-entity).
+Run `python python/benchmarks/tenant.py` against an installed wheel to
+measure these features. The script also works with the earlier text-only API.
 
 Run `cargo bench --locked --bench scale` for the 100,000-player workload.
 See [benchmark results and methodology](BENCHMARK.md) for the cost of joins,

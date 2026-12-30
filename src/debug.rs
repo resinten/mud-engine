@@ -167,6 +167,7 @@ impl Peer {
         // developer is typing the next line of a multi-command batch.
         if let Some(batch) = &self.batch {
             for (name, n) in &batch.schema {
+                world.settings.check(name, *n)?;
                 if world.live.tables.get(name).is_some_and(|t| t.arity != *n) {
                     return Err(format!("game changed the arity of {name}"));
                 }

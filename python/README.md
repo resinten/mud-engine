@@ -1,9 +1,9 @@
 # resinten-mud
 
 An in-process Rust rules engine for Python. Define facts and positive Datalog
-rules at runtime. Each transaction returns the changes to both base facts and
-derived views. Indexed joins and incremental view maintenance support recursive
-rules, deletion and multiple proofs of the same fact.
+rules at runtime. Transactions return net changes to base facts and derived
+views by default. Indexed joins and incremental view maintenance support
+recursive rules, deletion and multiple proofs of the same fact.
 
 ## Quick start
 
@@ -32,6 +32,70 @@ assert not world.exists('CanGo("tom", _)')
 Engine.verify("world.mud")
 world.load("world.mud")
 ```
+
+## Updating and querying by tenant and entity
+
+Use Datalog to define the rules once. Pass application values directly as
+tuples on the hot path. Python strings are always data, including `"_"`,
+quotes and newlines.
+
+```python
+from resinten_mud import Engine
+
+engine = Engine()
+engine.create_index("Watch", [0, 1, 2])
+engine.create_index("Out", [1, 2])
+engine.subscribe(["Out"])
+engine.apply([
+    'Matched(t,x,tag) :- EntSource(t,x), Watch(t,x,"active",tag)',
+    'Out(tag,t,x) :- Matched(t,x,tag), Allowed(t,tag)',
+])
+
+tenant, entity = "tenant1", "ent1"
+delta = engine.apply_facts(add=[
+    ("EntSource", tenant, entity),
+    ("Watch", tenant, entity, "active", "read"),
+    ("Allowed", tenant, "read"),
+], remove=[])
+assert delta["added"] == [{"table": "Out", "row": ["read", tenant, entity]}]
+assert engine.contains("Out", "read", tenant, entity)
+assert engine.contains("Matched", tenant, entity, "read")
+assert engine.query('Out(tag,"tenant1","ent1")') == [{"tag": "read"}]
+
+delta = engine.apply_facts(remove=[("EntSource", tenant, entity)])
+assert len(delta["removed"]) == 1
+engine.subscribe_all()
+```
+
+* `apply_facts(add=None, remove=None)` takes iterables of tuples starting with a
+  predicate name. Use strings or signed 64-bit integers for fields. Booleans
+  and floats are rejected. Use `("Flag",)` for zero fields. The entire batch
+  is atomic. Duplicate rows collapse and removals run first, so a row in
+  both lists ends up present. Finish any manual transaction first.
+* `contains(table, *values)` checks a complete committed row in the hash set.
+  An unknown table returns `False`. A wrong field count on a known table
+  raises `EngineError`. For patterns, `exists` uses direct membership for
+  a single fully bound fact and stops at the first match for other queries.
+* `create_index(table, columns)` registers an equality index outside a
+  transaction. Column numbers are zero-based, distinct and order-independent.
+  Register before first use or backfill existing rows. Out-of-range columns
+  fail at registration or when the table first acquires an arity. Each index
+  costs memory and write time. Choose columns commonly bound **together** in
+  queries or joins. Partial keys still use the automatic single-column indexes
+  or another applicable composite index.
+* `subscribe(names)` replaces the list of tables returned by future commits
+  through `apply`, `apply_facts` and `execute`. Pass `[]` for empty deltas or
+  call `subscribe_all()` to restore the default. No existing rows are replayed.
+  All tables remain available for inference, queries and checkpoints.
+* Index definitions and subscriptions belong to the engine instance. A load
+  on the same engine rebuilds indexes and keeps the filter. A conflicting
+  arity fails the load atomically. Configure a fresh engine separately.
+* Interned values are shared within one world and retained after deletion.
+  For workloads with many unique, short-lived IDs, saving and reloading
+  rebuilds the dictionary from current rows and rules.
+
+Run `python python/benchmarks/tenant.py` from the repository root using
+each installed wheel to compare commit and lookup timings.
 
 ## API
 

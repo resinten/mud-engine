@@ -11,7 +11,8 @@ pub(super) struct Table {
     pub arity: usize,
     pub(super) facts: Set<Arc<Row>>,
     pub rows: Bucket,
-    indexes: Vec<HashMap<String, Bucket>>,
+    indexes: Vec<HashMap<Id, Bucket>>,
+    composites: Map<Vec<usize>, HashMap<Row, Bucket>>,
 }
 
 impl Table {
@@ -48,9 +49,29 @@ impl Table {
             return false;
         }
         for (index, key) in self.indexes.iter_mut().zip(shared.iter()) {
-            index.entry(key.clone()).or_default().insert(shared.clone());
+            index.entry(*key).or_default().insert(shared.clone());
+        }
+        for (columns, index) in &mut self.composites {
+            index
+                .entry(project(&shared, columns))
+                .or_default()
+                .insert(shared.clone());
         }
         true
+    }
+
+    pub(super) fn create_index(&mut self, cols: &[usize]) {
+        if cols.len() == 1 || self.composites.contains_key(cols) {
+            return;
+        }
+        let mut index: HashMap<Row, Bucket> = HashMap::new();
+        for row in &self.rows {
+            index
+                .entry(project(row, cols))
+                .or_default()
+                .insert(row.clone());
+        }
+        self.composites.insert(cols.to_vec(), index);
     }
 
     fn remove(&mut self, row: &Row) {
@@ -62,21 +83,34 @@ impl Table {
                 index.remove(key);
             }
         }
+        for (columns, index) in &mut self.composites {
+            let key = project(row, columns);
+            let bucket = index.get_mut(&key).unwrap();
+            bucket.remove(row);
+            if bucket.is_empty() {
+                index.remove(&key);
+            }
+        }
     }
 
-    // Probe the smallest available bucket. Unification checks the other
-    // columns, including repeated variables and literals.
-    fn candidates(&self, terms: &Row, b: &Binding) -> Option<&Bucket> {
+    fn candidates(&self, terms: &[Term], b: &Binding) -> Option<&Bucket> {
         let mut best = &self.rows;
         for (term, index) in terms.iter().zip(&self.indexes) {
-            if let Some(key) = if variable(term) {
-                b.get(term)
-            } else {
-                Some(term)
-            } {
-                let bucket = index.get(key)?;
+            if let Some(key) = term.bound(b) {
+                let bucket = index.get(&key)?;
                 if bucket.len() < best.len() {
                     best = bucket
+                }
+            }
+        }
+        if best.len() > 1 {
+            for (columns, index) in &self.composites {
+                let key: Option<Row> = columns.iter().map(|&c| terms[c].bound(b)).collect();
+                if let Some(key) = key {
+                    let bucket = index.get(&key)?;
+                    if bucket.len() < best.len() {
+                        best = bucket
+                    }
                 }
             }
         }
@@ -84,31 +118,57 @@ impl Table {
     }
 }
 
+fn project(row: &[Id], cols: &[usize]) -> Row {
+    cols.iter().map(|&c| row[c]).collect()
+}
+
 #[derive(Default)]
 pub(super) struct Store {
     pub tables: Map<String, Table>,
-    pub rules: Set<Rule>,
+    pub rules: Map<Rule, Plan>,
+    pub dict: Dictionary,
 }
 
-// Last write wins within a transaction. Staging never copies committed rows.
 #[derive(Default)]
 pub(super) struct Batch {
     pub(super) schema: Map<String, usize>,
-    facts: Map<Atom, bool>,
+    pub(super) facts: HashMap<Fact, bool>,
     rules: Map<Rule, bool>,
 }
 
 impl Batch {
-    pub fn stage(&mut self, store: &Store, head: Atom, body: Vec<Atom>, add: bool) -> Result<()> {
-        for a in std::iter::once(&head).chain(&body) {
-            store.check(a)?;
-            let n = self.schema.entry(a.0.clone()).or_insert(a.1.len());
-            if *n != a.1.len() {
-                return Err(format!("{} expects {n} arguments", a.0));
+    pub fn declare(
+        &mut self,
+        store: &Store,
+        settings: &Settings,
+        name: &str,
+        arity: usize,
+    ) -> Result<()> {
+        if let Some(n) = self.schema.get(name) {
+            if *n != arity {
+                return Err(format!("{name} expects {n} arguments"));
             }
+        } else {
+            store.check_arity(name, arity)?;
+            settings.check(name, arity)?;
+            self.schema.insert(name.to_owned(), arity);
+        }
+        Ok(())
+    }
+    pub fn stage(
+        &mut self,
+        store: &Store,
+        settings: &Settings,
+        head: Atom,
+        body: Vec<Atom>,
+        add: bool,
+    ) -> Result<()> {
+        for a in std::iter::once(&head).chain(&body) {
+            self.declare(store, settings, &a.0, a.1.len())?;
         }
         if body.is_empty() {
-            self.facts.insert(head, add);
+            let fields = head.1.iter().map(|s| Scalar::from_literal(s)).collect();
+            self.facts.insert(Fact(head.0, fields), add);
         } else {
             self.rules.insert((head, body), add);
         }
@@ -116,145 +176,341 @@ impl Batch {
     }
 }
 
-fn bind(mut b: Binding, terms: &Row, row: &Row) -> Option<Binding> {
-    for (term, v) in terms.iter().zip(row) {
-        if term == "_" {
-            continue;
-        }
-        if variable(term) {
-            if let Some(prev) = b.get(term) {
-                if prev != v {
-                    return None;
-                }
-            } else {
-                b.insert(term.clone(), v.clone());
-            }
-        } else if term != v {
-            return None;
+#[derive(Clone, Eq, PartialEq, Hash)]
+struct Tuple(String, Row);
+
+// Compile constants to world-local IDs and variable names to slots once
+// per installed rule. An ad hoc query cannot grow the dictionary.
+type Binding = Vec<Option<Id>>;
+enum Term {
+    Any,
+    Var(usize),
+    Literal(Id),
+}
+impl Term {
+    fn bound(&self, b: &Binding) -> Option<Id> {
+        match self {
+            Self::Any => None,
+            Self::Var(i) => b[*i],
+            Self::Literal(id) => Some(*id),
         }
     }
-    Some(b)
+}
+struct Pattern(String, Vec<Term>);
+impl Pattern {
+    fn compile(
+        atom: &Atom,
+        vars: &mut Map<String, usize>,
+        resolve: &mut impl FnMut(Scalar) -> Option<Id>,
+    ) -> Option<Self> {
+        let mut terms = Vec::with_capacity(atom.1.len());
+        for s in &atom.1 {
+            terms.push(if s == "_" {
+                Term::Any
+            } else if variable(s) {
+                let next = vars.len();
+                Term::Var(*vars.entry(s.clone()).or_insert(next))
+            } else {
+                Term::Literal(resolve(Scalar::from_literal(s))?)
+            });
+        }
+        Some(Self(atom.0.clone(), terms))
+    }
+    fn bind(&self, mut b: Binding, row: &Row) -> Option<Binding> {
+        for (term, &v) in self.1.iter().zip(row) {
+            if let Some(id) = term.bound(&b) {
+                if id != v {
+                    return None;
+                }
+            } else if let Term::Var(i) = term {
+                b[*i] = Some(v)
+            }
+        }
+        Some(b)
+    }
+}
+
+// A join level holds only the remaining candidates for its current input.
+struct Frame<'a> {
+    pattern: &'a Pattern,
+    input: Binding,
+    rows: std::collections::hash_set::Iter<'a, Arc<Row>>,
+    once: bool,
+    distinct: Option<HashSet<Binding>>,
+}
+
+impl<'a> Frame<'a> {
+    fn new(pattern: &'a Pattern, input: Binding, rows: &'a Bucket) -> Self {
+        let once = pattern
+            .1
+            .iter()
+            .all(|t| matches!(t, Term::Any) || t.bound(&input).is_some());
+        // Rows differing only in anonymous columns yield the same binding.
+        let project = !once && pattern.1.iter().any(|t| matches!(t, Term::Any));
+        Self {
+            pattern,
+            input,
+            rows: rows.iter(),
+            once,
+            distinct: project.then(HashSet::new),
+        }
+    }
+
+    fn advance(&mut self) -> Option<Binding> {
+        for row in self.rows.by_ref() {
+            if let Some(b) = self.pattern.bind(self.input.clone(), row) {
+                if let Some(seen) = &mut self.distinct {
+                    if !seen.insert(b.clone()) {
+                        continue;
+                    }
+                }
+                if self.once {
+                    self.rows = Default::default();
+                }
+                return Some(b);
+            }
+        }
+        None
+    }
+}
+
+pub(super) struct Plan {
+    head: Pattern,
+    body: Vec<Pattern>,
+    slots: usize,
+}
+impl Plan {
+    fn new((head, body): &Rule, dict: &mut Dictionary) -> Self {
+        let mut vars = Map::new();
+        let mut intern = |s| Some(dict.intern(s));
+        let head = Pattern::compile(head, &mut vars, &mut intern).unwrap();
+        let body = body
+            .iter()
+            .map(|a| Pattern::compile(a, &mut vars, &mut intern).unwrap())
+            .collect();
+        Self {
+            head,
+            body,
+            slots: vars.len(),
+        }
+    }
+    fn empty(&self) -> Binding {
+        vec![None; self.slots]
+    }
 }
 
 impl Store {
-    // All bindings at one step have the same bound columns. Choose a
-    // selective next atom from a sample and probe separately for each row.
-    fn matches(&self, body: &[Atom], skip: Option<usize>, seed: Binding) -> Vec<Binding> {
-        let mut pending: Vec<_> = body
+    pub fn install_rule(&mut self, rule: Rule) -> bool {
+        let plan = Plan::new(&rule, &mut self.dict);
+        self.rules.insert(rule, plan).is_none()
+    }
+
+    fn query_plan(&self, body: &[Atom]) -> Option<(Vec<Pattern>, Map<String, usize>)> {
+        let mut vars = Map::new();
+        let patterns = body
             .iter()
-            .enumerate()
-            .filter(|(i, _)| Some(*i) != skip)
-            .map(|(_, a)| a)
-            .collect();
-        let mut bindings = vec![seed];
-        while !pending.is_empty() && !bindings.is_empty() {
-            let (i, _) = pending
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, a)| {
-                    self.tables
-                        .get(&a.0)
-                        .and_then(|t| t.candidates(&a.1, &bindings[0]))
-                        .map_or(0, Bucket::len)
-                })
-                .unwrap();
-            let atom = pending.swap_remove(i);
-            let Some(table) = self.tables.get(&atom.0) else {
-                return vec![];
-            };
-            // If only anonymous columns vary, one matching witness suffices.
-            let existential = atom
-                .1
-                .iter()
-                .all(|s| s == "_" || !variable(s) || bindings[0].contains_key(s));
-            let mut next = Vec::new();
-            for b in bindings {
-                if let Some(rows) = table.candidates(&atom.1, &b) {
-                    for row in rows {
-                        if let Some(out) = bind(b.clone(), &atom.1, row) {
-                            next.push(out);
-                            if existential {
-                                break;
-                            }
-                        }
+            .map(|a| Pattern::compile(a, &mut vars, &mut |s| self.dict.lookup(&s)))
+            .collect::<Option<Vec<_>>>()?;
+        Some((patterns, vars))
+    }
+
+    // Depth-first indexed join. A visitor can stop on the first complete
+    // witness. Keep an explicit stack so long rules don't use the call stack.
+    fn visit(
+        &self,
+        body: &[Pattern],
+        skip: Option<usize>,
+        seed: Binding,
+        mut emit: impl FnMut(&Binding) -> bool,
+    ) -> bool {
+        let mut order = Vec::with_capacity(body.len());
+        for (i, a) in body.iter().enumerate() {
+            if skip != Some(i) {
+                let Some(table) = self.tables.get(&a.0) else {
+                    return false;
+                };
+                order.push((a, table));
+            }
+        }
+        if order.is_empty() {
+            return emit(&seed);
+        }
+        let mut stack = Vec::with_capacity(order.len());
+        let mut next = Some(seed);
+        let mut planned = 0;
+        loop {
+            if let Some(b) = next.take() {
+                let depth = stack.len();
+                if depth == order.len() {
+                    if emit(&b) {
+                        return true;
+                    }
+                } else {
+                    // Order each new level by the first binding reaching it.
+                    // Later bindings still probe their own smallest buckets.
+                    if depth == planned && depth + 1 < order.len() {
+                        let best = (depth..order.len())
+                            .min_by_key(|&i| {
+                                let (a, t) = order[i];
+                                t.candidates(&a.1, &b).map_or(0, Bucket::len)
+                            })
+                            .unwrap();
+                        order.swap(depth, best);
+                        planned += 1;
+                    }
+                    let (a, t) = order[depth];
+                    if let Some(rows) = t.candidates(&a.1, &b) {
+                        stack.push(Frame::new(a, b, rows));
                     }
                 }
             }
-            if !existential && atom.1.iter().any(|s| s == "_") {
-                next.sort_unstable();
-                next.dedup();
+            while next.is_none() {
+                let Some(frame) = stack.last_mut() else {
+                    return false;
+                };
+                next = frame.advance();
+                if next.is_none() {
+                    stack.pop();
+                }
             }
-            bindings = next;
         }
-        bindings
     }
 
-    pub fn join(&self, body: &[Atom]) -> Set<Binding> {
-        self.matches(body, None, Binding::new())
+    pub fn exists(&self, body: &[Atom]) -> bool {
+        if let [a] = body {
+            if a.1.iter().all(|s| !variable(s)) {
+                let Some(t) = self.tables.get(&a.0) else {
+                    return false;
+                };
+                let row: Option<Row> =
+                    a.1.iter()
+                        .map(|s| self.dict.lookup(&Scalar::from_literal(s)))
+                        .collect();
+                return row.is_some_and(|r| t.rows.contains(&r));
+            }
+        }
+        let Some((patterns, vars)) = self.query_plan(body) else {
+            return false;
+        };
+        self.visit(&patterns, None, vec![None; vars.len()], |_| true)
+    }
+
+    pub fn join(&self, body: &[Atom]) -> Vec<Value> {
+        let Some((patterns, vars)) = self.query_plan(body) else {
+            return vec![];
+        };
+        // Preserve lexical ordering of bindings across different ID allocations.
+        let mut matches = Set::new();
+        self.visit(&patterns, None, vec![None; vars.len()], |b| {
+            matches.insert(
+                vars.values()
+                    .map(|&i| self.dict.literal(b[i].unwrap()))
+                    .collect::<Vec<_>>(),
+            );
+            false
+        });
+        matches
             .into_iter()
+            .map(|values| {
+                Value::Object(
+                    vars.keys()
+                        .cloned()
+                        .zip(values.into_iter().map(value))
+                        .collect(),
+                )
+            })
             .collect()
     }
 
-    fn derive(
-        &self,
-        (head, body): &Rule,
-        skip: Option<usize>,
-        seed: Binding,
-        queue: &mut VecDeque<Atom>,
-    ) {
-        for b in self.matches(body, skip, seed) {
-            let row = head
+    fn derive(&self, plan: &Plan, skip: Option<usize>, seed: Binding, queue: &mut VecDeque<Tuple>) {
+        self.visit(&plan.body, skip, seed, |b| {
+            let row = plan
+                .head
                 .1
                 .iter()
-                .map(|s| b.get(s).unwrap_or(s).clone())
+                .map(|term| term.bound(b).expect("validated head"))
                 .collect();
-            queue.push_back(Atom(head.0.clone(), row));
-        }
+            queue.push_back(Tuple(plan.head.0.clone(), row));
+            false
+        });
     }
 
-    // Anchor each matching occurrence (including self-joins) to the delta.
-    fn propagate(&self, delta: &Atom, queue: &mut VecDeque<Atom>) {
-        for rule in &self.rules {
-            for (i, a) in rule.1.iter().enumerate() {
+    fn propagate(&self, delta: &Tuple, queue: &mut VecDeque<Tuple>) {
+        for plan in self.rules.values() {
+            for (i, a) in plan.body.iter().enumerate() {
                 if a.0 == delta.0 {
-                    if let Some(b) = bind(Binding::new(), &a.1, &delta.1) {
-                        self.derive(rule, Some(i), b, queue);
+                    if let Some(b) = a.bind(plan.empty(), &delta.1) {
+                        self.derive(plan, Some(i), b, queue);
                     }
                 }
             }
         }
     }
 
-    pub fn commit(&mut self, batch: Batch) -> Value {
+    fn encode(&self, mut rows: Vec<Tuple>) -> Value {
+        let literal = |id: &Id| self.dict.literal(*id);
+        rows.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.iter().map(literal).cmp(b.1.iter().map(literal)))
+        });
+        Value::Array(
+            rows.into_iter()
+                .map(|Tuple(name, row)| {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("table".into(), Value::String(name));
+                    obj.insert(
+                        "row".into(),
+                        Value::Array(row.iter().map(literal).map(value).collect()),
+                    );
+                    Value::Object(obj)
+                })
+                .collect(),
+        )
+    }
+
+    pub fn commit(&mut self, batch: Batch, settings: &Settings) -> Value {
         for (name, arity) in batch.schema {
-            self.tables.entry(name).or_insert_with(|| Table::new(arity));
+            self.tables.entry(name.clone()).or_insert_with(|| {
+                let mut t = Table::new(arity);
+                if let Some(defs) = settings.indexes.get(&name) {
+                    for cols in defs {
+                        t.create_index(cols);
+                    }
+                }
+                t
+            });
         }
         let mut remove = VecDeque::new();
         let mut insert = VecDeque::new();
-        for (a, add) in batch.facts {
-            let facts = &mut self.tables.get_mut(&a.0).unwrap().facts;
+        for (Fact(name, fields), add) in batch.facts {
+            let facts = &mut self.tables.get_mut(&name).unwrap().facts;
             if add {
-                if facts.insert(Arc::new(a.1.clone())) {
-                    insert.push_back(a)
+                let row = fields
+                    .into_iter()
+                    .map(|s| self.dict.intern(s))
+                    .collect::<Row>();
+                if facts.insert(Arc::new(row.clone())) {
+                    insert.push_back(Tuple(name, row))
                 }
-            } else if facts.remove(&a.1) {
-                remove.push_back(a)
+            } else if let Some(row) = self.dict.lookup_row(&fields) {
+                if facts.remove(&row) {
+                    remove.push_back(Tuple(name, row))
+                }
             }
         }
         let mut new_rules = vec![];
         for (rule, add) in batch.rules {
             if add {
-                if !self.rules.contains(&rule) {
+                if !self.rules.contains_key(&rule) {
                     new_rules.push(rule)
                 }
-            } else if self.rules.remove(&rule) {
-                self.derive(&rule, None, Binding::new(), &mut remove);
+            } else if let Some(plan) = self.rules.remove(&rule) {
+                self.derive(&plan, None, plan.empty(), &mut remove);
             }
         }
-
         // Enumerate lost proofs before removing their last visible input.
         // Even cyclic proofs disappear when their only root is removed.
-        let mut removed = Set::new();
+        let mut removed = HashSet::new();
         while let Some(a) = remove.pop_front() {
             let table = &self.tables[&a.0];
             if table.facts.contains(&a.1) || !table.rows.contains(&a.1) {
@@ -268,12 +524,13 @@ impl Store {
         // Check only overdeleted heads for surviving alternative proofs.
         // Further consequences are restored by the insertion worklist.
         for a in &removed {
-            for (head, body) in &self.rules {
+            for plan in self.rules.values() {
+                let head = &plan.head;
                 if head.0 != a.0 {
                     continue;
                 }
-                if let Some(seed) = bind(Binding::new(), &head.1, &a.1) {
-                    if !self.matches(body, None, seed).is_empty() {
+                if let Some(seed) = head.bind(plan.empty(), &a.1) {
+                    if self.visit(&plan.body, None, seed, |_| true) {
                         insert.push_back(a.clone());
                         break;
                     }
@@ -281,21 +538,73 @@ impl Store {
             }
         }
         for rule in new_rules {
-            self.derive(&rule, None, Binding::new(), &mut insert);
-            self.rules.insert(rule);
+            let plan = Plan::new(&rule, &mut self.dict);
+            self.derive(&plan, None, plan.empty(), &mut insert);
+            self.rules.insert(rule, plan);
         }
-        let mut added = Set::new();
+        // All overdeletions are needed for recursive rederivation. Once
+        // rederivation is seeded, track only rows the client will receive.
+        let visible = |a: &Tuple| {
+            settings
+                .subscriptions
+                .as_ref()
+                .is_none_or(|s| s.contains(&a.0))
+        };
+        removed.retain(visible);
+        let mut added = vec![];
         while let Some(a) = insert.pop_front() {
             if self.tables.get_mut(&a.0).unwrap().insert(&a.1) {
                 self.propagate(&a, &mut insert);
-                if !removed.remove(&a) {
-                    added.insert(a);
+                if visible(&a) && !removed.remove(&a) {
+                    added.push(a);
                 }
             }
         }
-        let encode = |set: Set<Atom>| {
-            set.into_iter().map(|Atom(name,row)|json!({"table":name,"row":row.iter().map(|s|value(s)).collect::<Vec<_>>()})).collect::<Vec<_>>()
+        let mut result = serde_json::Map::new();
+        result.insert("added".into(), self.encode(added));
+        result.insert("removed".into(), self.encode(removed.into_iter().collect()));
+        Value::Object(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composite_buckets_are_backfilled_and_maintained_on_derived_rows() {
+        let mut e = Engine::default();
+        e.execute("Out(tag,t,x) :- Watch(t,x,tag)").unwrap();
+        for fact in [
+            "Watch(1,1,3)",
+            "Watch(1,2,4)",
+            "Watch(2,1,5)",
+            "Watch(3,1,6)",
+            "Watch(1,3,7)",
+        ] {
+            e.execute(fact).unwrap();
+        }
+        let count = |e: &Engine| {
+            let body = e.live.query_body("Out(tag,1,1)").unwrap();
+            let (p, _) = e.live.query_plan(&body).unwrap();
+            e.live.tables["Out"]
+                .candidates(&p[0].1, &vec![None])
+                .map_or(0, Bucket::len)
         };
-        json!({"added":encode(added),"removed":encode(removed)})
+        assert_eq!(count(&e), 3);
+        e.create_index("Out", vec![2, 1]).unwrap();
+        e.create_index("Out", vec![1, 2]).unwrap();
+        assert_eq!(e.live.tables["Out"].composites.len(), 1);
+        assert_eq!(count(&e), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.mud");
+        e.save(&path).unwrap();
+        e.execute("-Watch(1,1,3)").unwrap();
+        assert_eq!(count(&e), 0);
+        e.execute("Watch(1,1,4)").unwrap();
+        assert_eq!(count(&e), 1);
+        e.load(&path).unwrap();
+        assert_eq!(count(&e), 1);
+        assert!(e.exists("Out(3,1,1)").unwrap());
     }
 }

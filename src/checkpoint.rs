@@ -60,7 +60,9 @@ impl Engine {
         if self.in_transaction() {
             return Err("commit or roll back before loading".into());
         }
-        self.live = read_store(path.as_ref())?;
+        let mut candidate = read_store(path.as_ref())?;
+        self.settings.restore(&mut candidate)?;
+        self.live = candidate;
         #[cfg(feature = "debug-server")]
         self.stop_debug();
         Ok(())
@@ -160,7 +162,7 @@ mod binary {
             for row in &t.facts {
                 out.push(1);
                 for s in row.iter() {
-                    string(out, s)?
+                    string(out, store.dict.literal(*s))?
                 }
             }
             if t.facts.len() != t.rows.len() {
@@ -170,13 +172,13 @@ mod binary {
                     }
                     out.push(0);
                     for s in row.iter() {
-                        string(out, s)?
+                        string(out, store.dict.literal(*s))?
                     }
                 }
             }
         }
         size(out, store.rules.len())?;
-        for (head, body) in &store.rules {
+        for (head, body) in store.rules.keys() {
             string(
                 out,
                 &format!(
@@ -237,7 +239,7 @@ mod binary {
                     if variable(s) || term != s || !p.0.is_empty() {
                         return Err("invalid literal".into());
                     }
-                    row.push(term);
+                    row.push(store.dict.intern(Scalar::from_literal(&term)));
                 }
                 if !t.restore_row(row, asserted) {
                     return Err("duplicate checkpoint row".into());
@@ -256,7 +258,7 @@ mod binary {
                 }
                 store.check(a)?;
             }
-            if !store.rules.insert((head, body)) {
+            if !store.install_rule((head, body)) {
                 return Err("duplicate checkpoint rule".into());
             }
         }

@@ -105,6 +105,40 @@ Remove Tom with `-Player("tom")`. The resulting delta includes both changes.
 * Writes auto-commit unless grouped with begin and commit. Staged writes, begin and rollback acknowledge with {"ok":true}. Queries and catalog commands see the last commit. Any command error returns an error field and aborts the entire open batch. Stop sending the batch on error because later writes will auto-commit. EOF discards pending work.
 * Commit returns net added and removed arrays, including derived rows. Apply the entire delta before rendering a frame. Changes to definitions alone can produce empty arrays.
 
+## Reclaiming unused values
+
+The engine interns distinct strings and integers. Deleting facts leaves
+those values available for reuse. If a long-running world cycles through
+many unique IDs, run `compact` between transactions during a loading
+screen or maintenance window. This is optional and synchronous. It works
+in memory without writing a file or publishing a fact delta.
+
+```text
+Player("visitor")
+-Player("visitor")
+Player("tom")
+compact
+```
+
+In a new world the last reply is
+`{"symbols_before":2,"symbols_after":1,"reclaimed":1}`. Counts describe
+distinct typed values. A symbol stays live while any visible row or
+installed rule references it, including a constant in a rule that has
+never matched.
+
+- Rust callers use `let stats = world.compact()?;` and read
+  `stats.symbols_before`, `stats.symbols_after` and `stats.reclaimed()`.
+- Python callers use [engine.compact()](python/README.md#dictionary-compaction).
+- The CLI, Godot and C bindings accept the same `compact` command.
+  In Godot use `JSON.parse_string(world.execute("compact"))`.
+
+Direct Rust and Python calls reject an open batch without changing it.
+A failed text command follows the usual rollback rule. Compaction preserves
+rules, prepared queries, indexes, subscriptions and thread settings. It
+can pause for longer when live IDs move and indexes need rebuilding.
+Freed memory may stay available to the process for later allocations.
+See [pause and memory measurements](BENCHMARK.md#dictionary-compaction).
+
 ## Single-file checkpoints
 
 Checkpoint commands work in local sessions, Godot and C. Attached debug clients cannot access files.

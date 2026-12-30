@@ -190,6 +190,30 @@ assert plan.query_many([("a", "door"), ("a", "window")]) == [[("open",)], []]
 Run `python python/benchmarks/prepared.py` to compare preparation, text
 queries, single prepared calls and batches.
 
+## Dictionary compaction
+
+Call `engine.compact()` between transactions if your application repeatedly
+adds and deletes many distinct IDs or other values. Schedule it during a
+pause. Compaction is synchronous and releases the GIL while Rust works.
+Keep the engine available exclusively to this call until it returns.
+
+```python
+from resinten_mud import Engine
+
+engine = Engine()
+engine.apply_facts(add=[("Player", "visitor"), ("Player", "tom")])
+engine.apply_facts(remove=[("Player", "visitor")])
+assert engine.compact() == {"symbols_before": 2, "symbols_after": 1, "reclaimed": 1}
+assert engine.contains("Player", "tom")
+```
+
+Counts refer to distinct typed values in the internal dictionary. The
+engine keeps every value referenced by visible facts, derived rows or
+installed rules. It rebuilds affected indexes when IDs move. Prepared
+queries stay valid. There is no checkpoint write or commit delta. The
+allocator may reuse freed memory within the process. A direct call during
+a transaction raises `EngineError` and leaves that transaction open.
+
 ## Experimental commit threads
 
 ```python

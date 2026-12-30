@@ -234,6 +234,7 @@ impl Engine {
                             "begin"
                                 | "commit"
                                 | "rollback"
+                                | "compact"
                                 | "load"
                                 | "save"
                                 | "verify"
@@ -378,6 +379,18 @@ impl Engine {
                 .map_err(EngineError::new_err)?["rules"]
                 .take(),
         )
+    }
+
+    /// Reclaim unused interned values synchronously between transactions.
+    fn compact(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let report = py
+            .detach(|| self.world.compact())
+            .map_err(EngineError::new_err)?;
+        let result = PyDict::new(py);
+        result.set_item("symbols_before", report.symbols_before)?;
+        result.set_item("symbols_after", report.symbols_after)?;
+        result.set_item("reclaimed", report.reclaimed())?;
+        Ok(result.into_any().unbind())
     }
 
     /// Atomically save the current world to a native checkpoint.

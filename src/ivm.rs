@@ -1,4 +1,6 @@
 //! Incremental maintenance with support counts and recursive delete/rederive.
+mod compact;
+pub use compact::Compaction;
 mod compiled;
 mod delta;
 mod prepared;

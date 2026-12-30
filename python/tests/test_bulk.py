@@ -94,3 +94,23 @@ class TestBulk(unittest.TestCase):
         e.create_index("R", [2, 0])
         e.create_index("R", [0, 1, 2])
         self.assertEqual(e.query_many("R", patterns), expected)
+
+    def test_parallel_literal_dispatch_and_bulk_reads(self):
+        e = self.e
+        e.apply(['Grant(x,"read") :- Topic(x,"read",1)',
+                 'Grant(x,"write") :- Topic(x,"write",1)',
+                 'Grant(x,"read") :- Backup(x)',
+                 'Grant(x,"any") :- Topic(x,_,_)'])
+        e.create_index("Grant", [0, 1])
+        e.subscribe(["Grant"])
+        keys = [(i, "read") for i in range(256)]
+        rows = [("Topic", i, "read", 1) for i in range(256)]
+        self.assertEqual(len(e.apply_facts(rows)["added"]), 512)
+        self.assertEqual(e.contains_many("Grant", keys), [True] * 256)
+        self.assertEqual(e.query_many("Grant", [(0, None)]), [[("any",), ("read",)]])
+        delta = e.apply_facts(add=[("Backup", i) for i in range(256)], remove=rows)
+        self.assertEqual(len(delta["removed"]), 256)
+        self.assertTrue(all(f["row"][1] == "any" for f in delta["removed"]))
+        self.assertEqual(e.contains_many("Grant", keys), [True] * 256)
+        e.execute('-Grant(x,"read") :- Backup(x)')
+        self.assertEqual(e.contains_many("Grant", keys), [False] * 256)

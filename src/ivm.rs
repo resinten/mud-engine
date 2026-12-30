@@ -19,6 +19,10 @@ pub(super) struct Table {
     pub rows: Bucket,
     indexes: Vec<HashMap<Id, Bucket>>,
     composites: Map<Vec<usize>, HashMap<Row, Bucket>>,
+    // Share one immutable plan between the catalog and both dispatch indexes.
+    // Each self-join occurrence is a distinct anchor for a delta.
+    consumers: Dispatch<(Arc<Plan>, usize)>,
+    producers: Dispatch<Arc<Plan>>,
 }
 
 impl Table {
@@ -197,7 +201,7 @@ fn project(row: &[Id], cols: &[usize]) -> Row {
 #[derive(Default)]
 pub(super) struct Store {
     pub tables: Map<String, Table>,
-    pub rules: Map<Rule, Plan>,
+    pub rules: Map<Rule, Arc<Plan>>,
     pub dict: Dictionary,
 }
 
@@ -288,6 +292,17 @@ impl Pattern {
         }
         Some(Self(atom.0.clone(), terms))
     }
+    fn literals(&self) -> (Vec<usize>, Row) {
+        self.1
+            .iter()
+            .enumerate()
+            .filter_map(|(column, term)| match term {
+                Term::Literal(id) => Some((column, *id)),
+                _ => None,
+            })
+            .unzip()
+    }
+
     fn bind(&self, mut b: Binding, row: &Row) -> Option<Binding> {
         for (term, &v) in self.1.iter().zip(row) {
             if let Some(id) = term.bound(&b) {
@@ -299,6 +314,75 @@ impl Pattern {
             }
         }
         Some(b)
+    }
+}
+
+// One entry per anchor, even when several columns are fixed. Grouping by
+// literal positions lets a delta probe once per shape instead of once per rule.
+// Variables (including repeated variables) are still checked by Pattern::bind.
+struct Dispatch<T> {
+    unrestricted: Vec<T>,
+    groups: Map<Vec<usize>, HashMap<Row, Vec<T>>>,
+}
+
+impl<T> Default for Dispatch<T> {
+    fn default() -> Self {
+        Self {
+            unrestricted: Vec::new(),
+            groups: Map::new(),
+        }
+    }
+}
+
+impl<T> Dispatch<T> {
+    fn insert(&mut self, pattern: &Pattern, item: T) {
+        let (columns, key) = pattern.literals();
+        if columns.is_empty() {
+            self.unrestricted.push(item);
+        } else {
+            self.groups
+                .entry(columns)
+                .or_default()
+                .entry(key)
+                .or_default()
+                .push(item);
+        }
+    }
+
+    fn remove(&mut self, pattern: &Pattern, matches: impl Fn(&T) -> bool) {
+        let (columns, key) = pattern.literals();
+        if columns.is_empty() {
+            self.unrestricted.retain(|item| !matches(item));
+            return;
+        }
+        let group = self.groups.get_mut(&columns).unwrap();
+        let bucket = group.get_mut(&key).unwrap();
+        bucket.retain(|item| !matches(item));
+        if bucket.is_empty() {
+            group.remove(&key);
+        }
+        if group.is_empty() {
+            self.groups.remove(&columns);
+        }
+    }
+
+    fn candidates<'a>(&'a self, row: &'a [Id]) -> impl Iterator<Item = &'a T> {
+        let mut key = Row::new();
+        self.unrestricted.iter().chain(
+            self.groups
+                .iter()
+                .filter_map(move |(columns, group)| {
+                    // The common one-literal probe needs no temporary allocation.
+                    if let [c] = columns.as_slice() {
+                        group.get(std::slice::from_ref(&row[*c]))
+                    } else {
+                        key.clear();
+                        key.extend(columns.iter().map(|&c| row[c]));
+                        group.get(&key)
+                    }
+                })
+                .flatten(),
+        )
     }
 }
 
@@ -372,9 +456,43 @@ impl Plan {
 }
 
 impl Store {
-    pub fn install_rule(&mut self, rule: Rule) -> bool {
-        let plan = Plan::new(&rule, &mut self.dict);
-        self.rules.insert(rule, plan).is_none()
+    // Normal commits and checkpoint restore both declare tables first.
+    pub fn install_rule(&mut self, rule: Rule) -> Option<Arc<Plan>> {
+        let std::collections::btree_map::Entry::Vacant(entry) = self.rules.entry(rule) else {
+            return None;
+        };
+        let plan = Arc::new(Plan::new(entry.key(), &mut self.dict));
+        for (i, atom) in plan.body.iter().enumerate() {
+            self.tables
+                .get_mut(&atom.0)
+                .unwrap()
+                .consumers
+                .insert(atom, (plan.clone(), i));
+        }
+        self.tables
+            .get_mut(&plan.head.0)
+            .unwrap()
+            .producers
+            .insert(&plan.head, plan.clone());
+        entry.insert(plan.clone());
+        Some(plan)
+    }
+
+    fn uninstall_rule(&mut self, rule: &Rule) -> Option<Arc<Plan>> {
+        let plan = self.rules.remove(rule)?;
+        for (i, atom) in plan.body.iter().enumerate() {
+            self.tables
+                .get_mut(&atom.0)
+                .unwrap()
+                .consumers
+                .remove(atom, |(other, j)| *j == i && Arc::ptr_eq(other, &plan));
+        }
+        self.tables
+            .get_mut(&plan.head.0)
+            .unwrap()
+            .producers
+            .remove(&plan.head, |other| Arc::ptr_eq(other, &plan));
+        Some(plan)
     }
 
     fn query_plan(&self, body: &[Atom]) -> Option<(Vec<Pattern>, Map<String, usize>)> {
@@ -508,13 +626,9 @@ impl Store {
     }
 
     fn propagate(&self, delta: &Tuple, queue: &mut VecDeque<Tuple>) {
-        for plan in self.rules.values() {
-            for (i, a) in plan.body.iter().enumerate() {
-                if a.0 == delta.0 {
-                    if let Some(b) = a.bind(plan.empty(), &delta.1) {
-                        self.derive(plan, Some(i), b, queue);
-                    }
-                }
+        for (plan, i) in self.tables[&delta.0].consumers.candidates(&delta.1) {
+            if let Some(b) = plan.body[*i].bind(plan.empty(), &delta.1) {
+                self.derive(plan, Some(*i), b, queue);
             }
         }
     }
@@ -552,12 +666,10 @@ impl Store {
     }
 
     fn supported(&self, a: &Tuple) -> bool {
-        self.rules.values().any(|plan| {
-            let head = &plan.head;
-            head.0 == a.0
-                && head
-                    .bind(plan.empty(), &a.1)
-                    .is_some_and(|seed| self.visit(&plan.body, None, seed, |_| true))
+        self.tables[&a.0].producers.candidates(&a.1).any(|plan| {
+            plan.head
+                .bind(plan.empty(), &a.1)
+                .is_some_and(|seed| self.visit(&plan.body, None, seed, |_| true))
         })
     }
 
@@ -615,10 +727,8 @@ impl Store {
         let mut new_rules = vec![];
         for (rule, add) in batch.rules {
             if add {
-                if !self.rules.contains_key(&rule) {
-                    new_rules.push(rule)
-                }
-            } else if let Some(plan) = self.rules.remove(&rule) {
+                new_rules.push(rule);
+            } else if let Some(plan) = self.uninstall_rule(&rule) {
                 self.derive(&plan, None, plan.empty(), &mut remove);
             }
         }
@@ -668,9 +778,9 @@ impl Store {
             insert.extend(removed.iter().filter(|a| self.supported(a)).cloned());
         }
         for rule in new_rules {
-            let plan = Plan::new(&rule, &mut self.dict);
-            self.derive(&plan, None, plan.empty(), &mut insert);
-            self.rules.insert(rule, plan);
+            if let Some(plan) = self.install_rule(rule) {
+                self.derive(&plan, None, plan.empty(), &mut insert);
+            }
         }
         // All overdeletions are needed for recursive rederivation. Once
         // rederivation is seeded, track only rows the client will receive.
@@ -716,6 +826,124 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_dispatch_filters_anchors_and_proofs_and_prunes_empty_buckets() {
+        let mut e = Engine::default();
+        let join = "Pair(a,b) :- Watch(a,1,2), Watch(b,1,2)";
+        for cmd in [
+            "Any(x) :- Watch(x,_,_)",
+            "Same(x) :- Watch(x,x,_)",
+            "Out(x,1) :- Watch(x,1,_)",
+            "Out(x,2) :- Watch(x,_,2)",
+            "Out(x,3) :- Watch(x,2,1)",
+            "Out(x,4) :- Watch(x,1,1)",
+            "Out(x,5) :- Watch(x,1,2)",
+            "Out(x,6) :- Watch(x,\"1\",2)",
+            join,
+            join,
+        ] {
+            e.execute(cmd).unwrap();
+        }
+        let check = |e: &Engine| {
+            let id = |n| e.live.dict.lookup(&Scalar::Int(n)).unwrap();
+            let watch = &e.live.tables["Watch"].consumers;
+            // Two unrestricted, two one-column, one composite and two self-join anchors.
+            assert_eq!(watch.candidates(&[id(3), id(1), id(2)]).count(), 7);
+            assert_eq!(watch.candidates(&[id(3), id(2), id(2)]).count(), 3);
+            assert_eq!(watch.candidates(&[id(3), id(3), id(3)]).count(), 2);
+            assert_eq!(
+                e.live.tables["Out"]
+                    .producers
+                    .candidates(&[id(3), id(1)])
+                    .count(),
+                1
+            );
+        };
+        check(&e);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("literals.mud");
+        e.save(&path).unwrap();
+        e.load(&path).unwrap();
+        check(&e);
+        e.execute("Watch(3,1,2)").unwrap();
+        e.execute("Watch(4,1,2)").unwrap();
+        assert_eq!(
+            e.execute("?Out(3,y)").unwrap()["rows"],
+            json!([{"y":1},{"y":2},{"y":5}])
+        );
+        assert!(e.exists("Pair(3,4),Pair(4,3),Any(3)").unwrap());
+        assert!(!e.exists("Same(3)").unwrap());
+        e.execute(&format!("-{join}")).unwrap();
+        assert!(!e.exists("Pair(_,_)").unwrap());
+        e.execute("-Out(x,5) :- Watch(x,1,2)").unwrap();
+        e.execute("Watch(5,1,2)").unwrap();
+        assert!(!e.exists("Out(5,5)").unwrap());
+        e.execute("-Out(x,1) :- Watch(x,1,_)").unwrap();
+        assert!(!e.live.tables["Watch"]
+            .consumers
+            .groups
+            .contains_key(&vec![1]));
+        e.execute(join).unwrap();
+        assert!(e.exists("Pair(5,3)").unwrap());
+    }
+
+    #[test]
+    fn dispatch_tracks_occurrences_and_producers_across_edits_and_restore() {
+        let mut e = Engine::default();
+        let join = "Two(x,z) :- Edge(x,y), Edge(y,z)";
+        for cmd in [
+            join,
+            join,
+            "Two(x,y) :- Backup(x,y)",
+            "Other(x) :- Edge(x,_)",
+        ] {
+            e.execute(cmd).unwrap();
+        }
+        let check = |e: &Engine| {
+            let edge = &e.live.tables["Edge"];
+            let two = &e.live.tables["Two"];
+            assert_eq!(edge.consumers.unrestricted.len(), 3);
+            assert_eq!(two.producers.unrestricted.len(), 2);
+            assert!(two.consumers.unrestricted.is_empty());
+            assert!(edge.producers.unrestricted.is_empty());
+            let mut positions: Vec<_> = edge
+                .consumers
+                .unrestricted
+                .iter()
+                .filter(|(plan, _)| plan.head.0 == "Two")
+                .map(|(_, i)| *i)
+                .collect();
+            positions.sort_unstable();
+            assert_eq!(positions, [0, 1]);
+        };
+        check(&e);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dispatch.mud");
+        e.save(&path).unwrap();
+        e.load(path).unwrap();
+        check(&e);
+
+        // The middle edge must trigger both positions of the same rule.
+        for cmd in ["Edge(1,2)", "Edge(3,4)", "Edge(2,3)", "Backup(1,3)"] {
+            e.execute(cmd).unwrap();
+        }
+        assert!(e.exists("Two(1,3)").unwrap());
+        assert!(e.exists("Two(2,4)").unwrap());
+        e.execute(&format!("-{join}")).unwrap();
+        assert_eq!(e.live.tables["Edge"].consumers.unrestricted.len(), 1);
+        assert_eq!(e.live.tables["Two"].producers.unrestricted.len(), 1);
+        assert!(e.exists("Two(1,3)").unwrap());
+        assert!(!e.exists("Two(2,4)").unwrap());
+        e.execute("-Backup(1,3)").unwrap();
+        assert!(!e.exists("Two(1,3)").unwrap());
+        e.execute("Edge(4,5)").unwrap();
+        assert!(e.exists("Other(4)").unwrap());
+        assert!(!e.exists("Two(3,5)").unwrap());
+        e.execute(join).unwrap();
+        check(&e);
+        assert!(e.exists("Two(3,5)").unwrap());
+    }
 
     #[test]
     fn composite_buckets_are_backfilled_and_maintained_on_derived_rows() {

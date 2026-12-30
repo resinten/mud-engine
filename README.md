@@ -229,6 +229,18 @@ LD_LIBRARY_PATH=target/release ./client
 
 Transactions stage the last operation for each fact and rule. At commit,
 each visible insertion or deletion drives the matching rule body positions.
+Every table indexes the rules that read it, including each occurrence in
+a self-join. A second index narrows the search for surviving proofs after
+deletion to rules that produce that table. Both indexes update on rule
+edits and rebuild on checkpoint load.
+
+The engine automatically filters these rules by literal values. For example,
+`Watch(x,"read",1)` only receives deltas with both that string and that
+integer in the specified columns. `Watch(x,_,_)` still receives every
+change to the table. Existing rules benefit without any configuration or
+`create_index` calls. See the [dependency](BENCHMARK.md#rule-dependency-indexes)
+and [literal](BENCHMARK.md#literal-dispatch) benchmarks.
+
 Rows, index keys and variable bindings use world-local 32-bit IDs for typed
 values. Each relation has hash indexes on each column. Rust and Python
 callers can register additional composite indexes with `create_index`.

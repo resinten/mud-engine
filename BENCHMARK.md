@@ -207,6 +207,42 @@ removals separately with the subscriptions used in production. A large
 transaction alone does not predict a win. These are synthetic runs and
 the worker threshold of 128 is experimental.
 
+## Rule dependency indexes
+
+Run the [dispatch benchmark](python/benchmarks/dispatch.py) from this
+branch with each installed wheel. The same script works on main at
+`681eaa6` and on `perf/rule-dispatch`.
+
+```sh
+python python/benchmarks/dispatch.py --rules 4 64 512 --batch 512 --repeats 9
+```
+
+Each sample commits 512 additions to `Active`, then commits their
+retractions. Four rules each derive one row per input. Extra rules read
+an unrelated table, except in the final control where they read `Active`
+and join with an empty filter. That keeps the number of output rows
+constant. All rows are maintained, with subscriptions empty. Staging and
+result checks are outside the timer. The driver skips a warm-up pair.
+
+Local Linux x86-64, CPython 3.12, one thread, release wheels 0.1.2.dev2
+and 0.1.2.dev4. Times are medians of five runs' median add-plus-retract
+times. Each run has nine measured pairs per configuration.
+
+| Rules | Rules reading Active | Main (ms) | Indexed dispatch (ms) | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 4 | 4.84 | 3.69 | 1.31× |
+| 64 | 4 | 7.50 | 3.37 | 2.22× |
+| 512 | 4 | 33.65 | 4.59 | 7.33× |
+| 512 | 512 | 101.66 | 74.89 | 1.36× |
+
+The biggest gain came from skipping unrelated rules. Even in the final
+control, dispatch can skip work on derived tables and during rederivation.
+At 512 rules with four consumers, individual run medians ranged from
+26.37 to 37.51 ms on main and 3.87 to 6.59 ms on the branch. Smaller
+differences are sensitive to noise on the shared host. These synthetic
+timings exclude rule installation and removal. Removing a rule scans
+the affected tables' dependency lists.
+
 ## Bulk reads from Python
 
 Run `python python/benchmarks/bulk.py --size 320 --batch 10000 --repeats 15`
@@ -233,3 +269,43 @@ is the median of three runs' median times on a shared machine.
 Membership already uses direct hash probes in both cases. Bulk queries
 also avoid parsing each query and building dictionaries. Returned data
 volume, key distribution and batch size will affect the savings.
+
+## Literal dispatch
+
+The engine automatically indexes rule body occurrences and heads by
+their literal positions and values. Each change probes one bucket per
+distinct set of literal positions. A pattern without constants is always
+considered. Repeated variables still require a binding check.
+
+Run the [benchmark](python/benchmarks/literals.py) using each release wheel.
+
+```sh
+python python/benchmarks/literals.py --rules 256 --kinds 1 16 256 --batch 512 --repeats 9
+```
+
+All 256 rules read the same table. Rule number `i` has the form
+`Out(x,i) :- Watch(x,k), Enabled(i)` with the numbers substituted as
+literals and `k = i % kinds`. One rule per kind has a matching enabled
+fact. This keeps the output at one row per input. As the number of kinds
+increases, fewer body occurrences match each change. The number of
+candidate heads for each removed output also drops from 256 to one with
+literal dispatch.
+
+Each sample times the commits for adding and removing 512 rows.
+Staging, setup, Python output and verification are excluded. The script
+checks the result count on every commit and the complete set of expected
+outputs after the warm-up addition. The following figures are medians
+of seven runs' median pair times on a shared Linux x86-64 host using
+CPython 3.12 and one thread. The baseline is the combined bulk lookup
+and dependency index commit `a7306a2` (0.1.2.dev5).
+
+| Kinds | Body candidates before → after | Baseline (ms) | Literal dispatch (ms) | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 256 → 256 | 28.60 | 30.04 | 0.95× |
+| 16 | 256 → 16 | 12.58 | 3.99 | 3.15× |
+| 256 | 256 → 1 | 12.05 | 2.13 | 5.67× |
+
+Candidate counts follow from the rule definitions. The benefit is largest
+when constants exclude many rules. When all constants match, the extra
+probe saves no body checks and the median was about 5% slower. Timing
+variation on this host was larger than that small difference.

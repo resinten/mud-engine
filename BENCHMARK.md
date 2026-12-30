@@ -795,3 +795,46 @@ reveals the skew. Times below are medians of five pinned runs, each using
 
 The extra planning work pays off when it prevents a much larger scan.
 The threshold of eight is a starting point for application benchmarks.
+
+## Combined comparison
+
+The [comparison on PR #14](https://github.com/resinten/mud-engine/pull/14)
+covers main, the integration build and [rebased PR #24](https://github.com/resinten/mud-engine/pull/24).
+The rebased version applies the same threshold to compiled and general
+joins. For native measurements, use identical copies of `benches/join_order.rs`,
+`benches/rule_plans.rs` and `benches/common` in each checkout. Register any
+missing benches with `harness = false`. Use separate Cargo target directories.
+Build with `cargo bench --locked --bench join_order --bench rule_plans --no-run`
+and run the binaries directly, one process per distribution or mode.
+
+With separate release wheels installed in virtual environments, use the
+same Python script from this branch for all three builds. Choose an unused
+path for the baseline checkpoint.
+
+```sh
+main-env/bin/python python/benchmarks/combined.py base.mud --create
+main-env/bin/python python/benchmarks/combined.py base.mud
+mega-env/bin/python python/benchmarks/combined.py base.mud
+adaptive-env/bin/python python/benchmarks/combined.py base.mud
+```
+
+Each run times ingestion into a fresh world and then loads the same
+checkpoint into a second empty world. Sixteen tenants have 1,024 entities
+each. Every entity has four independent Watch facts, one Owner and one Ready
+fact. Each tenant has 256 Enabled facts. The 102,400 assertions imply
+16,384 Hit rows and 16,384 Out rows.
+
+- Visible changes retract and restore 1,024 owners.
+- Redundant changes remove and restore one of four proofs per entity.
+- Replacements swap one proof per entity in a mixed batch and reverse
+  the swap. Both changes leave Out intact.
+- Dispatch measures 1,024 insertions and removals affecting one of 256
+  unary rules in a separate engine with subscriptions disabled.
+- Membership measures 1,024 individual checks. The optional bulk API
+  appears as a separate result on builds supporting it.
+
+The script reports nanoseconds. Each repeated timing excludes one warm-up.
+The digest covers returned changes, cycle creation and retraction, the rule
+catalog and every final table. Compare digests at the same round count.
+For parallel correctness checks pass `--threads 2`. Leave profiling off for
+timings. Run all six build orders on the same CPU to reduce ordering effects.

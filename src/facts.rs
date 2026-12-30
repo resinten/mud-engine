@@ -159,6 +159,7 @@ impl Engine {
         if self.in_transaction() {
             return Err("apply_facts requires no open transaction".into());
         }
+        let start = self.profiling.then(std::time::Instant::now);
         let mut batch = Batch::default();
         for (changes, adding) in [(remove, false), (add, true)] {
             for fact in changes {
@@ -167,7 +168,10 @@ impl Engine {
                 batch.facts.insert(fact, adding);
             }
         }
-        Ok(self.live.commit(batch, &self.settings))
+        if let Some(start) = start {
+            batch.staging_ns = start.elapsed().as_nanos() as u64;
+        }
+        Ok(self.commit(batch))
     }
 
     /// Test visible membership without parsing a query or materializing bindings.

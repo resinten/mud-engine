@@ -682,3 +682,42 @@ can retain freed pages, so process RSS may stay high. This workload has
 far more dead than live values. With a larger surviving world, rebuilding
 indexes may take longer and require more temporary memory. Schedule
 compaction explicitly outside frame-sensitive gameplay.
+
+## Commit profiling
+
+```sh
+python python/benchmarks/profiling.py --batch 2048 --repeats 7
+python python/benchmarks/profiling.py --batch 2048 --repeats 7 --profile
+python python/benchmarks/profiling.py --batch 4096 --repeats 7
+python python/benchmarks/profiling.py --batch 4096 --repeats 7 --profile
+```
+
+Run the unprofiled commands with both wheels and the profiled commands
+with dev16. Each pair adds a batch of Request tuples and retracts the
+same batch. Each request joins two indexed Watch rows with Enabled,
+yielding two Hit rows and one Out row with two independent proofs.
+Subscriptions are empty. The timer includes tuple conversion, commit,
+report construction when enabled and conversion of the empty delta.
+Setup, checking Out cardinality and reading snapshots are outside the
+timed calls. Two warm-up pairs precede each process's seven samples.
+
+These are medians of 12 fresh process medians per configuration on a
+shared Linux x86-64 host, CPython 3.12, one engine thread pinned to one
+CPU. Each of the six possible configuration orders ran twice. Baseline
+is the dev15 wheel from the source tree merged at `03a7023`. Times are
+elapsed milliseconds per add/remove pair.
+
+| Requests | Baseline | dev16 off | dev16 on | Off vs baseline | On vs off |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 14.51 | 13.92 | 17.92 | −4.1% | +28.7% |
+| 4,096 | 40.31 | 37.47 | 54.43 | −7.0% | +45.3% |
+
+The disabled build was slower than baseline in 5 of 12 and 6 of 12
+paired runs. The lower medians do not establish a speedup. For example,
+at 4,096 requests the baseline process medians ranged from 29.19 to
+54.12 ms and the disabled build ranged from 28.20 to 54.40 ms.
+
+Recording was slower than leaving profiling off in 9 of 12 and 12 of
+12 runs respectively. Each support mutation reads the clock twice while
+recording, and each rule evaluation updates statistics. Enable diagnostics
+for short intervals and turn them off when comparing production throughput.

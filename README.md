@@ -389,6 +389,74 @@ A table with incompatible arity returns an error, even after a load.
 See [Python usage](python/README.md#prepared-queries) and
 [measurements](BENCHMARK.md#prepared-queries).
 
+## Commit profiling
+
+Enable diagnostics on one engine between transactions. Existing callers
+can leave profiling off, which is the default. Python has the
+[same controls and extra conversion timings](python/README.md#commit-profiling).
+
+```rust
+let mut world = mud::Engine::default();
+world.execute("CanAct(x) :- Player(x), Ready(x)")?;
+world.execute("Ready(7)")?;
+world.set_profiling(true)?;
+let delta = world.execute("Player(7)")?;
+let p = world.last_profile().unwrap();
+assert_eq!(p["candidate_rows"], 1);
+assert_eq!(p["added"], 2);
+world.set_profiling(false)?;
+```
+
+`last_profile()` returns an owned JSON snapshot of the most recent successful
+commit, including automatic and empty commits. Before the first sample it
+returns `None`. Queries, rollbacks and errors leave it alone. `reset_profile()`
+and successful checkpoint loads clear the snapshot and preserve the setting.
+Disabling clears the snapshot too. Checkpoints contain no profiling data.
+
+### Reading a profile
+
+`commit_ns` measures elapsed time inside the Rust commit. Five fields
+partition this time. All timings use nanoseconds.
+
+| Field | Work measured |
+| --- | --- |
+| `input_ns` | Declare tables, intern values and determine assertion changes |
+| `index_ns` | Apply support changes and update row membership and indexes |
+| `rederive_ns` | Search for surviving proofs after recursive deletion |
+| `output_ns` | Sort and encode subscribed deltas |
+| `propagation_ns` | Remaining commit time, including dispatch, joins, rule edits, queues, worker coordination and cleanup |
+
+`process_cpu_ns` covers the same commit across all process threads on Linux,
+macOS and Windows. It includes unrelated work in the host process and can
+exceed elapsed time. It is null when unavailable. `staging_ns` separately
+sums parsing, validation and staging before commit, excluding time between
+commands. Report assembly and snapshot retrieval fall outside the timers.
+
+- `staged_facts` and `staged_rules` count distinct changes submitted after
+  resolving repeated writes. `added` and `removed` count returned rows.
+- `rows_inserted` and `rows_deleted` count actual membership transitions,
+  including hidden and temporary changes. `restored_rows` counts overdeleted
+  rows requeued directly by the surviving-proof search.
+- `rule_evaluations` counts dispatched rule occurrences, full evaluations
+  and proof searches. `candidate_rows` counts rows visited in join buckets,
+  excluding the incoming delta anchor. `derivations` counts complete proofs
+  enumerated for additions, losses and support rebuilds. A search that
+  stops at its first witness contributes candidates only. `rules` groups
+  these counters by rule text under `evaluations`, `candidate_rows` and
+  `derivations`. Worker counts are summed once.
+- `duplicate_derivations` counts extra positive supports at insertion after
+  consolidation, including an assertion overlapping a rule proof. Repeating
+  an asserted fact is a no-op.
+- `index_suggestions` groups probes by table and bound columns. A broad
+  probe has at least eight candidates, with at least four of the first
+  eight failing a bound-column comparison. Eight such probes in a commit
+  trigger a suggestion for a missing composite index. Hash iteration order
+  can affect this sample. The engine never creates an index automatically.
+
+Profile representative batches briefly. Verify a suggested index by
+replaying the same workload with profiling off and measuring memory and
+write costs too. See the [overhead benchmark](BENCHMARK.md#commit-profiling).
+
 ## Experimental parallel commits
 
 ```rust

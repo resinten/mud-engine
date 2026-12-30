@@ -11,6 +11,7 @@ use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple};
 use pyo3::IntoPyObjectExt;
 use serde_json::Value;
 use std::path::PathBuf;
+use std::time::Instant;
 
 pyo3::create_exception!(_native, EngineError, PyValueError);
 
@@ -186,6 +187,8 @@ impl PreparedQuery {
 #[pyclass(module = "resinten_mud")]
 struct Engine {
     world: mud::Engine,
+    python_input_ns: u64,
+    python_output_ns: u64,
 }
 
 #[pymethods]
@@ -196,7 +199,11 @@ impl Engine {
         let world = py
             .detach(|| mud::Engine::with_threads(threads))
             .map_err(EngineError::new_err)?;
-        Ok(Self { world })
+        Ok(Self {
+            world,
+            python_input_ns: 0,
+            python_output_ns: 0,
+        })
     }
 
     #[getter]
@@ -209,12 +216,39 @@ impl Engine {
         self.world.in_transaction()
     }
 
+    /// Enable or disable per-commit diagnostics between transactions.
+    fn set_profiling(&mut self, enabled: bool) -> PyResult<()> {
+        self.world
+            .set_profiling(enabled)
+            .map_err(EngineError::new_err)
+    }
+
+    #[getter]
+    fn profiling(&self) -> bool {
+        self.world.profiling()
+    }
+
+    /// Return a detached snapshot of the last profiled commit, or None.
+    fn last_profile(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let Some(mut report) = self.world.last_profile() else {
+            return Ok(py.None());
+        };
+        report["python_input_ns"] = self.python_input_ns.into();
+        report["python_output_ns"] = self.python_output_ns.into();
+        convert(py, report)
+    }
+
+    /// Clear the snapshot without disabling profiling.
+    fn reset_profile(&mut self) {
+        self.world.reset_profile();
+    }
+
     /// Execute a single engine command and return the complete response.
     fn execute(&mut self, py: Python<'_>, command: &str) -> PyResult<Py<PyAny>> {
         let result = py
             .detach(|| self.world.execute(command))
             .map_err(EngineError::new_err)?;
-        convert(py, result)
+        self.response(py, result, 0)
     }
 
     /// Apply fact and rule changes atomically. Return the net added and removed rows.
@@ -250,7 +284,7 @@ impl Engine {
                 self.world.execute("commit")
             })
             .map_err(EngineError::new_err)?;
-        convert(py, result)
+        self.response(py, result, 0)
     }
 
     /// Atomically apply (table, *values) tuples. Removals precede additions.
@@ -261,11 +295,13 @@ impl Engine {
         add: Option<&Bound<'_, PyAny>>,
         remove: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        let start = self.world.profiling().then(Instant::now);
         let (add, remove) = (facts(add)?, facts(remove)?);
+        let input_ns = start.map_or(0, |t| t.elapsed().as_nanos() as u64);
         let result = py
             .detach(|| self.world.apply_facts(add, remove))
             .map_err(EngineError::new_err)?;
-        convert(py, result)
+        self.response(py, result, input_ns)
     }
 
     /// Test one committed row directly, including derived rows.
@@ -412,6 +448,17 @@ impl Engine {
 }
 
 impl Engine {
+    fn response(&mut self, py: Python<'_>, result: Value, input_ns: u64) -> PyResult<Py<PyAny>> {
+        if !self.world.profiling() || result.get("added").is_none() {
+            return convert(py, result);
+        }
+        self.python_input_ns = input_ns;
+        let start = Instant::now();
+        let delta = convert(py, result);
+        self.python_output_ns = start.elapsed().as_nanos() as u64;
+        delta
+    }
+
     fn rows(&mut self, py: Python<'_>, pattern: &str) -> PyResult<Value> {
         let pattern = pattern.trim();
         let command = format!("?{}", pattern.strip_prefix('?').unwrap_or(pattern));

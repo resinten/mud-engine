@@ -168,7 +168,7 @@ impl PreparedQuery {
             *slot = Some(id);
         }
         if self.columns.is_empty() {
-            return if store.visit(&self.body, Walk::Query, seed, |_| true) {
+            return if store.visit(&self.body, Walk::Query, seed, &mut (), |_| true) {
                 vec![vec![]]
             } else {
                 vec![]
@@ -176,7 +176,7 @@ impl PreparedQuery {
         }
         let start = values.len();
         let mut rows = Vec::<Row>::new();
-        store.visit(&self.body, Walk::Query, seed, |binding| {
+        store.visit(&self.body, Walk::Query, seed, &mut (), |binding| {
             rows.push(
                 binding[start..start + self.columns.len()]
                     .iter()

@@ -146,10 +146,12 @@ dependencies = [
  "crc32fast",
  "foldhash",
  "indexmap",
+ "libc",
  "rayon",
  "serde_json",
  "smallvec",
  "tempfile",
+ "windows-sys",
 ]
 
 [[package]]
@@ -268,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "resinten-mud"
-version = "0.1.2-dev.15"
+version = "0.1.2-dev.16"
 dependencies = [
  "mud",
  "pyo3",

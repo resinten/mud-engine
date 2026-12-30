@@ -122,10 +122,14 @@ fn classify<'a>(
 }
 
 impl Store {
+    pub(crate) fn restore_supports(&mut self) {
+        self.refresh_supports(true, &mut ());
+    }
+
     // A rule edit can split a cycle or create a new one. Finish deletion
     // under the old classification, then classify the final fixed point.
     // Counts never decide whether a previously invisible insertion is visible.
-    pub(crate) fn refresh_supports(&mut self, loading: bool) {
+    pub(super) fn refresh_supports(&mut self, loading: bool, obs: &mut impl Observer) {
         let recursive = classify(&self.rules, &mut self.tables);
         let mut rebuild = Vec::new();
         for (name, table) in &mut self.tables {
@@ -147,9 +151,11 @@ impl Store {
                 let mut count = usize::from(table.facts.contains(row));
                 for plan in table.producers.candidates(row) {
                     if let Some(seed) = plan.head.bind(plan.empty(), row) {
-                        self.visit(&plan.body, Walk::Proofs, seed, |_| {
-                            count += 1;
-                            false
+                        obs.rule(plan, |obs| {
+                            self.visit(&plan.body, Walk::Proofs, seed, obs, |_| {
+                                count += 1;
+                                false
+                            })
                         });
                     }
                 }

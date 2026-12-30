@@ -136,6 +136,8 @@ Check for `ok` before rotating files. Errors contain an `error` string.
   rebuilds indexes. It does not recalculate rule results.
 * **load** replaces the whole world only after successful decoding. A
   missing, corrupt or unsupported file leaves the current world intact.
+  Loading rebuilds internal support counts from stored rows and rules.
+  This can add time for joins with many matches.
   Requery any client-side caches after load. No change delta is emitted.
 * Commit or roll back before saving or loading. As with other command errors,
   attempting either command inside a transaction aborts it. Direct Rust
@@ -248,9 +250,19 @@ Joins probe the smallest available bucket for the current bindings and check
 any remaining columns.
 A newly installed rule is evaluated against existing data.
 
-Deletions use delete/rederive (DRed). The engine temporarily removes affected
-consequences, checks for surviving proofs, and propagates restorations.
-This handles recursive cycles without counting circular proofs as support.
+For acyclic views, the engine counts independent ways to produce each row.
+For example, if both a team grant and a direct grant imply `Access(7)`,
+removing the team grant leaves `Access(7)` and its downstream views in place.
+Only the last lost support triggers a retraction. A direct assertion counts
+once, even if repeated. Each matching combination of body rows contributes
+one proof, including matches that differ only in anonymous columns. The
+engine stores an extra counter only for rows with multiple supports.
+
+Recursive tables use delete/rederive (DRed) so a cycle cannot sustain
+itself after losing its last outside proof. The engine detects cycles
+automatically on rule edits and checkpoint load. No API or rule changes
+are required. See the [support count benchmark](BENCHMARK.md#support-counts).
+
 Clients receive only net visible changes. Removing a rule can require
 evaluating its complete body. Changes with high fan-out, large recursive
 closures, unbound cross products and full result serialization can still

@@ -62,12 +62,13 @@ impl Engine {
         }
         let mut candidate = read_store(path.as_ref())?;
         self.settings.restore(&mut candidate)?;
+        candidate.refresh_supports(true);
         self.live = candidate;
         #[cfg(feature = "debug-server")]
         self.stop_debug();
         Ok(())
     }
-    /// Exercise the full restore path without modifying any world.
+    /// Decode and check the stored world without rebuilding runtime support counts.
     pub fn verify(path: impl AsRef<Path>) -> Result<()> {
         read_store(path.as_ref()).map(drop)
     }

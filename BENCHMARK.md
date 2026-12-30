@@ -309,3 +309,45 @@ Candidate counts follow from the rule definitions. The benefit is largest
 when constants exclude many rules. When all constants match, the extra
 probe saves no body checks and the median was about 5% slower. Timing
 variation on this host was larger than that small difference.
+
+## Support counts
+
+Use the same script from this checkout with each installed wheel.
+
+```sh
+python python/benchmarks/supports.py --rows 4096 --batch 1024 --depth 6 --sources 1 2 8
+```
+
+Each source independently derives the same 4,096 Access rows. Six more
+views form a chain after Access. Only the last view is subscribed. Each
+sample removes 1,024 facts from the first source and then adds them back.
+With one source, the whole chain must change. With two or eight sources
+the last view must emit nothing. The script checks both deltas and the
+restored row count. Times include Python conversion and result delivery
+through `apply_facts`. Rule setup and initial population are excluded.
+
+These are median times in milliseconds from three interleaved runs of
+11 samples each (median of run medians after warmup) on a shared Linux
+x86-64 host with CPython 3.12, release wheels and one engine thread.
+The pair is timed across both commits. Main is `681eaa6`, dispatch is
+`670fa9a`, and counts is the combined build (0.1.2.dev7).
+
+| Sources | Main remove | Dispatch remove | Counts remove | Main pair | Dispatch pair | Counts pair |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 29.30 | 31.70 | 24.85 | 40.09 | 45.57 | 37.82 |
+| 2 | 49.71 | 45.50 | 3.30 | 54.76 | 50.71 | 8.48 |
+| 8 | 42.81 | 39.82 | 3.52 | 48.25 | 47.24 | 9.93 |
+
+The combined build completed the two- and eight-source pairs about 6.5×
+and 4.9× faster than main. The one-source difference is small relative
+to run-to-run variation. These results depend on downstream fan-out and
+overlapping proofs. Joins with many matches that differ only in anonymous
+columns can cost more to count than an existence check. Checkpoint loads
+also rebuild counts. Benchmark these separately on representative data.
+
+Run `cargo test --release --lib metadata_scales -- --nocapture` to inspect
+the sparse counter payload. For 1,024 visible Access rows the map had no
+entries at one proof, then 1,024 entries from two through eight proofs.
+Each holds a shared row pointer and a counter (16 KiB total on this host).
+This excludes table metadata, hash capacity, allocator overhead and
+temporary work queues. It is not an estimate of process memory.

@@ -27,6 +27,12 @@ worlds. The format stores no native pointers, hash seeds or platform-sized
 integers. Materialized results are trusted, so changing evaluation semantics
 may require a migration.
 
+V1 stores no support counts. On load, after restoring configured indexes,
+the engine detects recursive tables and counts proofs for stored acyclic
+view rows, including direct assertions. A large join can therefore increase
+load time. Verification alone skips this step. Existing V1 files remain
+compatible.
+
 ## Adding another codec
 
 Assign a new ID and add a variant to `CheckpointFormat` in

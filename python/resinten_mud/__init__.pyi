@@ -11,6 +11,11 @@ class _Delta(TypedDict):
     added: list[_Fact]
     removed: list[_Fact]
 
+class _Compaction(TypedDict):
+    symbols_before: int
+    symbols_after: int
+    reclaimed: int
+
 class _Table(TypedDict):
     name: str
     arity: int
@@ -54,6 +59,7 @@ class Engine:
     def exists(self, pattern: str) -> bool: ...
     def tables(self, prefix: str = "") -> list[_Table]: ...
     def rules(self, prefix: str = "") -> list[str]: ...
+    def compact(self) -> _Compaction: ...
     def save(self, path: str | PathLike[str]) -> None: ...
     def load(self, path: str | PathLike[str]) -> None: ...
     @staticmethod

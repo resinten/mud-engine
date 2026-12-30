@@ -637,3 +637,48 @@ The separate installation medians moved by −17.1% and +2.2%. Pooling
 those identical installation phases across 42 runs per build gives
 157,842 → 156,342 rules/s (−1.0%). Measure startup and steady-state
 changes separately on a representative game or application.
+
+## Dictionary compaction
+
+```sh
+cargo bench --locked --bench dictionary -- --tail
+cargo bench --locked --bench dictionary
+cargo bench --locked --bench dictionary -- --tail --memory
+cargo bench --locked --bench dictionary -- --memory
+```
+
+Each process starts with 10,000 Watch facts, 32 Allowed facts and 10,000
+derived Out rows. Both Watch and Out have a two-column composite index.
+Each of five rounds inserts and retracts 100,000 unique 64-character
+strings in batches of 10,000. The engine also keeps one new Watch value
+per round. Each round verifies the dictionary counts, view cardinality and
+membership of the new result.
+
+- `--tail` creates the survivor first. All dead IDs are at the end of
+  the dictionary, so the remaining IDs and indexes can stay in place.
+- The default creates the survivor last. Its new ID requires remapping
+  Watch and Out, including their indexes. Allowed can keep its indexes.
+
+Heap tracking uses the benchmark's system allocator wrapper. It measures
+outstanding requested bytes before, during and after each compaction.
+The peak includes the starting heap. It excludes allocator metadata,
+internal copies during reallocation and pages cached by the allocator.
+Process peak RSS covers the entire run, including staging and commits.
+The timing runs disable heap tracking and measure only `Engine::compact()`.
+
+The table uses a release build on a shared Linux x86-64 host pinned to
+one CPU. Each layout has five heap samples and ten pause measurements
+from two separate timing processes. RSS is the larger timing-process peak.
+
+| Layout | Median heap before / peak / after (MiB) | Peak RSS (MiB) | Median pause (ms) | Observed range (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Dead suffix | 34.42 / 34.43 / 9.53 | 45.56 | 36.22 | 26.21–85.20 |
+| Remap two tables | 34.38 / 34.39 / 9.49 | 47.23 | 52.85 | 45.14–80.97 |
+
+Each compaction reclaimed exactly 100,000 values, leaving 10,002 after
+the first round and 10,006 after the fifth. The median reduction in
+outstanding heap requests was about 24.9 MiB in both layouts. An allocator
+can retain freed pages, so process RSS may stay high. This workload has
+far more dead than live values. With a larger surviving world, rebuilding
+indexes may take longer and require more temporary memory. Schedule
+compaction explicitly outside frame-sensitive gameplay.

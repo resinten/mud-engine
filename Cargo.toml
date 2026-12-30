@@ -57,3 +57,7 @@ harness = false
 [[bench]]
 name = "rule_plans"
 harness = false
+
+[[bench]]
+name = "dictionary"
+harness = false

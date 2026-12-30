@@ -9,8 +9,8 @@ mod facts;
 use facts::{Dictionary, Id, Row, Settings};
 pub use facts::{Fact, Scalar, ScalarRef};
 mod ivm;
-pub use ivm::PreparedQuery;
 use ivm::{Batch, Store};
+pub use ivm::{Compaction, PreparedQuery};
 mod ffi;
 type Result<T> = std::result::Result<T, String>;
 
@@ -185,6 +185,14 @@ impl Engine {
         let ok = json!({"ok":true});
         let (cmd, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         match line {
+            "compact" => {
+                let report = self.compact()?;
+                return Ok(json!({
+                    "symbols_before": report.symbols_before,
+                    "symbols_after": report.symbols_after,
+                    "reclaimed": report.reclaimed(),
+                }));
+            }
             "begin" => {
                 if self.batch.is_some() {
                     return Err("already in transaction".into());

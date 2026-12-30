@@ -62,12 +62,27 @@ pub(super) type Row = smallvec::SmallVec<[Id; 4]>;
 
 #[derive(Default)]
 pub(super) struct Dictionary {
-    // Append only: insertion positions are stable IDs. Keep both the typed
+    // Positions are stable between explicit compactions. Keep both the typed
     // value and canonical spelling for direct projection and V1 checkpoints.
     symbols: IndexMap<Scalar, String>,
 }
 
 impl Dictionary {
+    pub(super) fn len(&self) -> usize {
+        self.symbols.len()
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        // IndexMap visits in insertion order and preserves relative order.
+        let mut id = 0;
+        self.symbols.retain(|_, _| {
+            let retained = keep(id);
+            id += 1;
+            retained
+        });
+        self.symbols.shrink_to_fit();
+    }
+
     pub fn literal(&self, id: Id) -> &str {
         &self.symbols[id as usize]
     }

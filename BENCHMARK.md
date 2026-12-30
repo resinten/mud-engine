@@ -269,3 +269,43 @@ is the median of three runs' median times on a shared machine.
 Membership already uses direct hash probes in both cases. Bulk queries
 also avoid parsing each query and building dictionaries. Returned data
 volume, key distribution and batch size will affect the savings.
+
+## Literal dispatch
+
+The engine automatically indexes rule body occurrences and heads by
+their literal positions and values. Each change probes one bucket per
+distinct set of literal positions. A pattern without constants is always
+considered. Repeated variables still require a binding check.
+
+Run the [benchmark](python/benchmarks/literals.py) using each release wheel.
+
+```sh
+python python/benchmarks/literals.py --rules 256 --kinds 1 16 256 --batch 512 --repeats 9
+```
+
+All 256 rules read the same table. Rule number `i` has the form
+`Out(x,i) :- Watch(x,k), Enabled(i)` with the numbers substituted as
+literals and `k = i % kinds`. One rule per kind has a matching enabled
+fact. This keeps the output at one row per input. As the number of kinds
+increases, fewer body occurrences match each change. The number of
+candidate heads for each removed output also drops from 256 to one with
+literal dispatch.
+
+Each sample times the commits for adding and removing 512 rows.
+Staging, setup, Python output and verification are excluded. The script
+checks the result count on every commit and the complete set of expected
+outputs after the warm-up addition. The following figures are medians
+of seven runs' median pair times on a shared Linux x86-64 host using
+CPython 3.12 and one thread. The baseline is the combined bulk lookup
+and dependency index commit `a7306a2` (0.1.2.dev5).
+
+| Kinds | Body candidates before → after | Baseline (ms) | Literal dispatch (ms) | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 256 → 256 | 28.60 | 30.04 | 0.95× |
+| 16 | 256 → 16 | 12.58 | 3.99 | 3.15× |
+| 256 | 256 → 1 | 12.05 | 2.13 | 5.67× |
+
+Candidate counts follow from the rule definitions. The benefit is largest
+when constants exclude many rules. When all constants match, the extra
+probe saves no body checks and the median was about 5% slower. Timing
+variation on this host was larger than that small difference.

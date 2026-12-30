@@ -468,3 +468,65 @@ In a second set of five runs per build pinned to one CPU with
 720.2 thousand/s) while inserts fell (109.2 → 91.3 thousand/s).
 Eight-column reads and removals were again slower (588.3 → 551.4 and
 59.8 → 54.2 thousand/s). The peak memory results for both widths repeated.
+
+## Integer hashing and packed keys
+
+Run each layout in a fresh process with the same CPU and thread settings.
+
+```sh
+cargo bench --locked --bench hashing
+cargo bench --locked --bench hashing -- --skew
+```
+
+The benchmark loads 65,536 Watch rows, then backfills an index declared
+as `[1, 0]`. Each tenant has 256 entities. Adjacent even and odd entities
+belong to different tenants, so both IDs in a missing pair exist in the
+dictionary and in the individual indexes. The uniform layout has 256
+tenants, each with one tag per entity. The skewed layout has 128 tenants.
+One holds 129 tags per entity, accounting for 33,024 rows. The rest have one.
+
+Four builds isolate the two changes. All use the same benchmark source.
+
+| Build | Integer hasher | Two-column key | How to reproduce |
+| --- | --- | --- | --- |
+| Parent | Standard | Row | `a3a490a` adds the benchmark to `c298d6b` |
+| Hash only | FoldHash | Row | `7e67831` |
+| Pack only | Standard | u64 | In a checkout of `a5a983a`, set the `IdState` alias in `src/ivm.rs` to `std::collections::hash_map::RandomState` |
+| Both | FoldHash | u64 | `a5a983a` |
+
+The tables show median **nanoseconds per input** (lower is better) and
+peak process RSS in MiB. Each run warms up once and takes the median
+of seven samples. Each cell is the median across six interleaved runs
+on a shared Linux x86-64 host pinned to one CPU, using one engine thread.
+
+- Member checks 4,096 complete rows with `contains_many`, half present.
+- Hit and miss each use 2,048 `query_many` patterns with the tag unbound.
+- Join inserts 2,048 requests for `Out(t,x,k) :- Request(t,x), Watch(t,x,k)`.
+- Update replaces the tag on 2,048 Watch rows in one transaction.
+- Setup, input construction, verification and restoration are outside the
+  timers. Client deltas are disabled. Peak RSS includes the whole process.
+
+### Uniform keys
+
+| Build | Member | Hit | Miss | Join | Update | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Parent | 598 | 1407.5 | 222 | 4012 | 12578 | 36.5 |
+| Hash only | 492.5 | 1340.5 | 183 | 3814 | 10982.5 | 34.8 |
+| Pack only | 474.5 | 1196.5 | 186 | 4252.5 | 11365.5 | 33.1 |
+| Both | 396.5 | 1178.5 | 139 | 3789.5 | 10375.5 | 29.8 |
+
+### Skewed keys
+
+| Build | Member | Hit | Miss | Join | Update | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Parent | 535 | 1675.5 | 244 | 5223.5 | 10787 | 26.9 |
+| Hash only | 545.5 | 1696 | 160 | 4437.5 | 9749 | 26.5 |
+| Pack only | 512.5 | 1652.5 | 196 | 5422.5 | 10932 | 25.5 |
+| Both | 595.5 | 1560.5 | 137.5 | 5217.5 | 9839 | 23.3 |
+
+The combined build reduced median composite miss time by 37% on uniform
+keys and 44% on skewed keys. Peak RSS fell by about 18% and 13%. Results
+varied by operation. With skew, join time was essentially flat and full-row
+membership took 11% longer. Membership bypasses the pair index, so even
+the pack-only variation on this control illustrates timing noise. Test
+representative distributions before predicting application gains.

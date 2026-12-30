@@ -13,7 +13,47 @@ const PARALLEL_MIN: usize = 128;
 const WAVE_MAX: usize = 8192;
 
 type Rule = (Atom, Vec<Atom>);
-type Bucket = HashSet<Arc<Row>>;
+// Only interned IDs and tuples of IDs use the faster randomized hasher.
+// Raw text, user-supplied facts and table names retain their default hashers.
+type IdState = foldhash::fast::RandomState;
+type IdMap<K, V> = HashMap<K, V, IdState>;
+type Bucket = HashSet<Arc<Row>, IdState>;
+
+// The ordered equality key preserves both IDs in full.
+// The column list is canonicalized by Engine::create_index.
+fn pack(a: Id, b: Id) -> u64 {
+    (u64::from(a) << 32) | u64::from(b)
+}
+
+enum Composite {
+    Pair(IdMap<u64, Bucket>),
+    Wide(IdMap<Row, Bucket>),
+}
+
+impl Composite {
+    fn insert(&mut self, cols: &[usize], row: &Arc<Row>) {
+        let bucket = match self {
+            Self::Pair(index) => index.entry(pack(row[cols[0]], row[cols[1]])).or_default(),
+            Self::Wide(index) => index.entry(project(row, cols)).or_default(),
+        };
+        bucket.insert(row.clone());
+    }
+
+    fn remove(&mut self, cols: &[usize], row: &Row) {
+        match self {
+            Self::Pair(index) => remove_key(index, &pack(row[cols[0]], row[cols[1]]), row),
+            Self::Wide(index) => remove_key(index, &project(row, cols), row),
+        }
+    }
+}
+
+fn remove_key<K: Eq + std::hash::Hash>(index: &mut IdMap<K, Bucket>, key: &K, row: &Row) {
+    let bucket = index.get_mut(key).unwrap();
+    bucket.remove(row);
+    if bucket.is_empty() {
+        index.remove(key);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Table {
@@ -23,9 +63,9 @@ pub(super) struct Table {
     recursive: bool,
     // Distance to the last consumer for views eligible for consolidation.
     height: Option<usize>,
-    extra: HashMap<Arc<Row>, usize>,
-    indexes: Vec<HashMap<Id, Bucket>>,
-    composites: Map<Vec<usize>, HashMap<Row, Bucket>>,
+    extra: IdMap<Arc<Row>, usize>,
+    indexes: Vec<IdMap<Id, Bucket>>,
+    composites: Map<Vec<usize>, Composite>,
     // Share one immutable plan between the catalog and both dispatch indexes.
     // Each self-join occurrence is a distinct anchor for a delta.
     consumers: Dispatch<(Arc<Plan>, usize)>,
@@ -36,7 +76,7 @@ impl Table {
     pub(super) fn new(arity: usize) -> Self {
         Self {
             arity,
-            indexes: vec![HashMap::new(); arity],
+            indexes: (0..arity).map(|_| IdMap::default()).collect(),
             ..Self::default()
         }
     }
@@ -57,10 +97,7 @@ impl Table {
             index.entry(*key).or_default().insert(shared.clone());
         }
         for (columns, index) in &mut self.composites {
-            index
-                .entry(project(&shared, columns))
-                .or_default()
-                .insert(shared.clone());
+            index.insert(columns, &shared);
         }
         true
     }
@@ -69,12 +106,13 @@ impl Table {
         if cols.len() == 1 || self.composites.contains_key(cols) {
             return;
         }
-        let mut index: HashMap<Row, Bucket> = HashMap::new();
+        let mut index = if cols.len() == 2 {
+            Composite::Pair(IdMap::default())
+        } else {
+            Composite::Wide(IdMap::default())
+        };
         for row in &self.rows {
-            index
-                .entry(project(row, cols))
-                .or_default()
-                .insert(row.clone());
+            index.insert(cols, row);
         }
         self.composites.insert(cols.to_vec(), index);
     }
@@ -82,19 +120,10 @@ impl Table {
     fn remove(&mut self, row: &Row) {
         self.rows.remove(row);
         for (index, key) in self.indexes.iter_mut().zip(row) {
-            let bucket = index.get_mut(key).unwrap();
-            bucket.remove(row);
-            if bucket.is_empty() {
-                index.remove(key);
-            }
+            remove_key(index, key, row);
         }
         for (columns, index) in &mut self.composites {
-            let key = project(row, columns);
-            let bucket = index.get_mut(&key).unwrap();
-            bucket.remove(row);
-            if bucket.is_empty() {
-                index.remove(&key);
-            }
+            index.remove(columns, row);
         }
     }
 
@@ -116,12 +145,23 @@ impl Table {
         }
         if best.len() > 1 {
             for (columns, index) in &self.composites {
-                let key: Option<Row> = columns.iter().map(|&c| bound(c)).collect();
-                if let Some(key) = key {
-                    let bucket = index.get(&key)?;
-                    if bucket.len() < best.len() {
-                        best = bucket
+                let bucket = match index {
+                    Composite::Pair(index) => {
+                        let (Some(a), Some(b)) = (bound(columns[0]), bound(columns[1])) else {
+                            continue;
+                        };
+                        index.get(&pack(a, b))?
                     }
+                    Composite::Wide(index) => {
+                        let Some(key) = columns.iter().map(|&c| bound(c)).collect::<Option<Row>>()
+                        else {
+                            continue;
+                        };
+                        index.get(&key)?
+                    }
+                };
+                if bucket.len() < best.len() {
+                    best = bucket
                 }
             }
         }
@@ -319,7 +359,7 @@ impl Pattern {
 // Variables (including repeated variables) are still checked by Pattern::bind.
 struct Dispatch<T> {
     unrestricted: Vec<T>,
-    groups: Map<Vec<usize>, HashMap<Row, Vec<T>>>,
+    groups: Map<Vec<usize>, IdMap<Row, Vec<T>>>,
 }
 
 impl<T> Default for Dispatch<T> {
@@ -963,8 +1003,14 @@ mod tests {
                     assert!(Arc::ptr_eq(row, index[id].get(row).unwrap()));
                 }
                 for index in t.composites.values() {
-                    let (key, bucket) = index.get_key_value(row.as_ref()).unwrap();
-                    assert_eq!(key.spilled(), width > 4);
+                    let bucket = match index {
+                        Composite::Pair(index) => &index[&pack(row[0], row[1])],
+                        Composite::Wide(index) => {
+                            let (key, bucket) = index.get_key_value(row.as_ref()).unwrap();
+                            assert_eq!(key.spilled(), width > 4);
+                            bucket
+                        }
+                    };
                     assert!(Arc::ptr_eq(row, bucket.get(row).unwrap()));
                 }
                 assert!(e.contains("View", &fields).unwrap());
@@ -979,7 +1025,10 @@ mod tests {
             let t = &e.live.tables["View"];
             assert!(t.rows.is_empty() && t.extra.is_empty());
             assert!(t.indexes.iter().all(HashMap::is_empty));
-            assert!(t.composites.values().all(HashMap::is_empty));
+            assert!(t.composites.values().all(|index| match index {
+                Composite::Pair(index) => index.is_empty(),
+                Composite::Wide(index) => index.is_empty(),
+            }));
         }
     }
 
@@ -1099,6 +1148,52 @@ mod tests {
         e.execute(join).unwrap();
         check(&e);
         assert!(e.exists("Two(3,5)").unwrap());
+    }
+
+    #[test]
+    fn pair_key_preserves_both_full_width_ids_and_column_order() {
+        assert_eq!(pack(0, 0), 0);
+        assert_eq!(pack(0, Id::MAX), u32::MAX as u64);
+        assert_eq!(pack(Id::MAX, 0), 0xffff_ffff_0000_0000);
+        assert_eq!(pack(Id::MAX, Id::MAX), u64::MAX);
+
+        // Exercise actual backfill, incremental insertion and deletion with
+        // boundary IDs without interning billions of application values.
+        let mut table = Table::new(3);
+        let ids = [0, 1, 1 << 31, Id::MAX];
+        let cols = [0, 2];
+        for a in ids {
+            for b in ids {
+                assert!(table.restore_row(Row::from_slice(&[a, 0, b]), false));
+            }
+        }
+        table.create_index(&cols);
+        for a in ids {
+            assert!(table.restore_row(Row::from_slice(&[a, 1, a]), false));
+            table.remove(&Row::from_slice(&[a, 0, a]));
+        }
+        let Composite::Pair(index) = &table.composites[cols.as_slice()] else {
+            panic!("two-column index must use packed keys");
+        };
+        assert_eq!(index.len(), 16);
+        for a in ids {
+            for b in ids {
+                let bucket = table.bucket(|c| [Some(a), None, Some(b)][c]).unwrap();
+                assert_eq!(bucket.len(), 1);
+                assert!(bucket.contains(&Row::from_slice(&[a, u32::from(a == b), b])));
+            }
+        }
+        table.remove(&Row::from_slice(&[Id::MAX, 0, 1]));
+        assert!(table
+            .bucket(|c| [Some(Id::MAX), None, Some(1)][c])
+            .is_none());
+        assert_eq!(
+            table
+                .bucket(|c| [Some(Id::MAX), None, None][c])
+                .unwrap()
+                .len(),
+            3
+        );
     }
 
     #[test]

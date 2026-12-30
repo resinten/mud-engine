@@ -255,10 +255,18 @@ share the same stored row. This requires no API, rule or checkpoint changes.
 See the [row storage benchmark](BENCHMARK.md#compact-rows).
 
 Each relation has hash indexes on each column. Rust and Python callers
-can register additional composite indexes with `create_index`.
-Joins probe the smallest available bucket for the current bindings and check
-any remaining columns.
-A newly installed rule is evaluated against existing data.
+can register additional composite indexes with `create_index`. A two-column
+index such as `create_index("Watch", [0, 1])` packs both 32-bit IDs into
+one 64-bit key. This applies automatically to existing index declarations.
+Joins and bulk lookups probe the smallest available bucket for the current
+bindings and check remaining columns. A partially bound pair can still use
+a single-column index. A newly installed rule is evaluated against existing data.
+
+The engine uses randomized FoldHash for internal ID indexes and row sets.
+The symbol dictionary, external strings and staged facts retain their
+existing hashers. Hash values are local to the running engine. Checkpoint
+loads rebuild indexes using the current settings. See the
+[index benchmark](BENCHMARK.md#integer-hashing-and-packed-keys).
 
 For acyclic views, the engine counts independent ways to produce each row.
 For example, if both a team grant and a direct grant imply `Access(7)`,

@@ -132,7 +132,7 @@ impl Store {
             let was_recursive = table.recursive;
             table.recursive = recursive.contains(name.as_str());
             if table.recursive {
-                table.extra = HashMap::new();
+                table.extra = IdMap::default();
             } else if (was_recursive || loading)
                 && !table.rows.is_empty()
                 && !table.producers.is_empty()
@@ -142,7 +142,7 @@ impl Store {
         }
         for name in rebuild {
             let table = &self.tables[&name];
-            let mut extra = HashMap::new();
+            let mut extra = IdMap::default();
             for row in &table.rows {
                 let mut count = usize::from(table.facts.contains(row));
                 for plan in table.producers.candidates(row) {

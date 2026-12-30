@@ -53,3 +53,7 @@ harness = false
 [[bench]]
 name = "hashing"
 harness = false
+
+[[bench]]
+name = "rule_plans"
+harness = false

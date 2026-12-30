@@ -559,3 +559,81 @@ queries return tuples, so this measures the end-to-end API difference.
 Reusing a prepared join was about 2.7× faster than issuing the text query
 in this workload. Batch and individual prepared times were similar.
 Preparation is an extra cost, so keep a handle for repeated use.
+
+## Compiled rule joins
+
+Run a mode in a fresh process for timings and repeat with `--count` for
+allocation counts. The benchmark uses the same counting allocator as the
+short-row benchmark. Compare against `103f8e3` with only the new benchmark,
+its Cargo.toml entry and `benches/common/mod.rs` copied to the baseline.
+
+```sh
+for mode in unary pair chain fanout
+do
+  cargo bench --locked --bench rule_plans -- "$mode"
+  cargo bench --locked --bench rule_plans -- "$mode" --count
+done
+```
+
+Installation commits 1,024 staged rules with distinct heads and empty input
+tables. This includes plan compilation, dispatch registration, initial
+evaluation and dependency bookkeeping. Parsing and staging are outside the
+timer. A separate engine measures 12 cycles of adding and removing 1,024
+Trigger facts per transaction after one warm-up cycle. Each cycle has two
+commits, for 24,576 input changes in total. The benchmark checks the output
+count after warm-up and verifies that removals clear the view. The tests
+compare individual proofs against the general join walker.
+
+- Unary copies Trigger to a view.
+- Pair joins Trigger with Watch on tenant and entity.
+- Chain joins Trigger, Watch, Policy, Enabled and Owner with one proof per key.
+- Fanout uses the same five relations with 16 proofs per output.
+
+All cases use one thread and empty subscriptions. The four lookup tables
+have composite indexes on their first two columns. The data and input
+batches are constructed outside the update timer. Peak RSS from Linux
+`VmHWM` covers the whole process, including the catalog and staged inputs.
+
+The compiled layout supports two through eight input occurrences, at most
+eight columns per input and at most sixteen variable slots. Each qualifying
+rule retains one small array with ten bytes per occurrence plus the boxed
+slice handle on the plan. The array is shared by workers. The bounded
+executor keeps variable slots and join steps on the stack. Single-input
+rules have no join to plan and stay on the original path. The unary case is
+a control for timing variation.
+
+Medians over 21 fresh processes per mode and build on a shared Linux
+x86-64 host, pinned to one CPU. Runs alternated which binary went first.
+Each cell shows `103f8e3` → compiled. Rates are rules installed per second
+and input changes per second. The last column is peak process memory.
+
+| Mode | Installation/s | Changes/s | Change in throughput | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Unary | 349,188 → 429,947 | 696,429 → 740,348 | +6.3% | 7.00 → 7.10 |
+| Pair | 254,082 → 291,211 | 596,556 → 594,784 | -0.3% | 7.01 → 7.05 |
+| Chain | 185,090 → 153,523 | 253,275 → 314,554 | +24.2% | 6.91 → 6.97 |
+| Fanout | 155,706 → 159,161 | 30,860 → 34,526 | +11.9% | 15.58 → 15.62 |
+
+Allocation calls in a separate run with counting enabled, covering the
+full 1,024-rule installation or the 24 timed commits. Counts include
+reallocations and can vary slightly with hash table growth.
+
+| Mode | Installation calls | Commit calls | Reduction in commit calls |
+| --- | ---: | ---: | ---: |
+| Unary | 19,867 → 19,867 | 108,982 → 109,008 | 0.0% |
+| Pair | 25,010 → 22,962 | 158,144 → 59,851 | 62.2% |
+| Chain | 40,441 → 38,393 | 231,879 → 59,836 | 74.2% |
+| Fanout | 40,441 → 38,393 | 1,337,877 → 428,579 | 68.0% |
+
+The two five-input workloads improved commit throughput in 15 and 18 of
+21 paired runs respectively. The two-input join used fewer allocation
+calls with little difference between throughput medians. Peak RSS moved
+by less than 0.1 MiB in each mode. The unary control also moved despite
+using the original walker, so small timing differences merit caution.
+
+Installation was particularly noisy. Chain and Fanout install identical
+rules on empty tables before constructing their different input data.
+The separate installation medians moved by −17.1% and +2.2%. Pooling
+those identical installation phases across 42 runs per build gives
+157,842 → 156,342 rules/s (−1.0%). Measure startup and steady-state
+changes separately on a representative game or application.

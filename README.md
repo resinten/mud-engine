@@ -262,6 +262,15 @@ Joins and bulk lookups probe the smallest available bucket for the current
 bindings and check remaining columns. A partially bound pair can still use
 a single-column index. A newly installed rule is evaluated against existing data.
 
+When a rule joins several inputs, the engine can reuse a compiled layout
+for each input that can trigger a change. It records which columns supply
+new values and which can probe an index. Each change uses current bucket
+sizes to choose the join order and picks up new indexes. Rules with two to eight body
+atoms, up to eight fields per body atom and up to sixteen variables use
+this path automatically. Other rules use the general iterative evaluator.
+Both paths support the same syntax and checkpoint format. See the
+[rule join benchmark](BENCHMARK.md#compiled-rule-joins).
+
 The engine uses randomized FoldHash for internal ID indexes and row sets.
 The symbol dictionary, external strings and staged facts retain their
 existing hashers. Hash values are local to the running engine. Checkpoint

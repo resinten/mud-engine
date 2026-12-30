@@ -19,6 +19,10 @@ pub(super) struct Table {
     pub rows: Bucket,
     indexes: Vec<HashMap<Id, Bucket>>,
     composites: Map<Vec<usize>, HashMap<Row, Bucket>>,
+    // Share one immutable plan between the catalog and both dispatch indexes.
+    // Each self-join occurrence is a distinct anchor for a delta.
+    consumers: Vec<(Arc<Plan>, usize)>,
+    producers: Vec<Arc<Plan>>,
 }
 
 impl Table {
@@ -131,7 +135,7 @@ fn project(row: &[Id], cols: &[usize]) -> Row {
 #[derive(Default)]
 pub(super) struct Store {
     pub tables: Map<String, Table>,
-    pub rules: Map<Rule, Plan>,
+    pub rules: Map<Rule, Arc<Plan>>,
     pub dict: Dictionary,
 }
 
@@ -306,9 +310,43 @@ impl Plan {
 }
 
 impl Store {
-    pub fn install_rule(&mut self, rule: Rule) -> bool {
-        let plan = Plan::new(&rule, &mut self.dict);
-        self.rules.insert(rule, plan).is_none()
+    // Normal commits and checkpoint restore both declare tables first.
+    pub fn install_rule(&mut self, rule: Rule) -> Option<Arc<Plan>> {
+        let std::collections::btree_map::Entry::Vacant(entry) = self.rules.entry(rule) else {
+            return None;
+        };
+        let plan = Arc::new(Plan::new(entry.key(), &mut self.dict));
+        for (i, atom) in plan.body.iter().enumerate() {
+            self.tables
+                .get_mut(&atom.0)
+                .unwrap()
+                .consumers
+                .push((plan.clone(), i));
+        }
+        self.tables
+            .get_mut(&plan.head.0)
+            .unwrap()
+            .producers
+            .push(plan.clone());
+        entry.insert(plan.clone());
+        Some(plan)
+    }
+
+    fn uninstall_rule(&mut self, rule: &Rule) -> Option<Arc<Plan>> {
+        let plan = self.rules.remove(rule)?;
+        for atom in &plan.body {
+            self.tables
+                .get_mut(&atom.0)
+                .unwrap()
+                .consumers
+                .retain(|(other, _)| !Arc::ptr_eq(other, &plan));
+        }
+        self.tables
+            .get_mut(&plan.head.0)
+            .unwrap()
+            .producers
+            .retain(|other| !Arc::ptr_eq(other, &plan));
+        Some(plan)
     }
 
     fn query_plan(&self, body: &[Atom]) -> Option<(Vec<Pattern>, Map<String, usize>)> {
@@ -442,13 +480,9 @@ impl Store {
     }
 
     fn propagate(&self, delta: &Tuple, queue: &mut VecDeque<Tuple>) {
-        for plan in self.rules.values() {
-            for (i, a) in plan.body.iter().enumerate() {
-                if a.0 == delta.0 {
-                    if let Some(b) = a.bind(plan.empty(), &delta.1) {
-                        self.derive(plan, Some(i), b, queue);
-                    }
-                }
+        for (plan, i) in &self.tables[&delta.0].consumers {
+            if let Some(b) = plan.body[*i].bind(plan.empty(), &delta.1) {
+                self.derive(plan, Some(*i), b, queue);
             }
         }
     }
@@ -486,12 +520,10 @@ impl Store {
     }
 
     fn supported(&self, a: &Tuple) -> bool {
-        self.rules.values().any(|plan| {
-            let head = &plan.head;
-            head.0 == a.0
-                && head
-                    .bind(plan.empty(), &a.1)
-                    .is_some_and(|seed| self.visit(&plan.body, None, seed, |_| true))
+        self.tables[&a.0].producers.iter().any(|plan| {
+            plan.head
+                .bind(plan.empty(), &a.1)
+                .is_some_and(|seed| self.visit(&plan.body, None, seed, |_| true))
         })
     }
 
@@ -549,10 +581,8 @@ impl Store {
         let mut new_rules = vec![];
         for (rule, add) in batch.rules {
             if add {
-                if !self.rules.contains_key(&rule) {
-                    new_rules.push(rule)
-                }
-            } else if let Some(plan) = self.rules.remove(&rule) {
+                new_rules.push(rule);
+            } else if let Some(plan) = self.uninstall_rule(&rule) {
                 self.derive(&plan, None, plan.empty(), &mut remove);
             }
         }
@@ -602,9 +632,9 @@ impl Store {
             insert.extend(removed.iter().filter(|a| self.supported(a)).cloned());
         }
         for rule in new_rules {
-            let plan = Plan::new(&rule, &mut self.dict);
-            self.derive(&plan, None, plan.empty(), &mut insert);
-            self.rules.insert(rule, plan);
+            if let Some(plan) = self.install_rule(rule) {
+                self.derive(&plan, None, plan.empty(), &mut insert);
+            }
         }
         // All overdeletions are needed for recursive rederivation. Once
         // rederivation is seeded, track only rows the client will receive.
@@ -650,6 +680,62 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_tracks_occurrences_and_producers_across_edits_and_restore() {
+        let mut e = Engine::default();
+        let join = "Two(x,z) :- Edge(x,y), Edge(y,z)";
+        for cmd in [
+            join,
+            join,
+            "Two(x,y) :- Backup(x,y)",
+            "Other(x) :- Edge(x,_)",
+        ] {
+            e.execute(cmd).unwrap();
+        }
+        let check = |e: &Engine| {
+            let edge = &e.live.tables["Edge"];
+            let two = &e.live.tables["Two"];
+            assert_eq!(edge.consumers.len(), 3);
+            assert_eq!(two.producers.len(), 2);
+            assert!(two.consumers.is_empty());
+            assert!(edge.producers.is_empty());
+            let mut positions: Vec<_> = edge
+                .consumers
+                .iter()
+                .filter(|(plan, _)| plan.head.0 == "Two")
+                .map(|(_, i)| *i)
+                .collect();
+            positions.sort_unstable();
+            assert_eq!(positions, [0, 1]);
+        };
+        check(&e);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dispatch.mud");
+        e.save(&path).unwrap();
+        e.load(path).unwrap();
+        check(&e);
+
+        // The middle edge must trigger both positions of the same rule.
+        for cmd in ["Edge(1,2)", "Edge(3,4)", "Edge(2,3)", "Backup(1,3)"] {
+            e.execute(cmd).unwrap();
+        }
+        assert!(e.exists("Two(1,3)").unwrap());
+        assert!(e.exists("Two(2,4)").unwrap());
+        e.execute(&format!("-{join}")).unwrap();
+        assert_eq!(e.live.tables["Edge"].consumers.len(), 1);
+        assert_eq!(e.live.tables["Two"].producers.len(), 1);
+        assert!(e.exists("Two(1,3)").unwrap());
+        assert!(!e.exists("Two(2,4)").unwrap());
+        e.execute("-Backup(1,3)").unwrap();
+        assert!(!e.exists("Two(1,3)").unwrap());
+        e.execute("Edge(4,5)").unwrap();
+        assert!(e.exists("Other(4)").unwrap());
+        assert!(!e.exists("Two(3,5)").unwrap());
+        e.execute(join).unwrap();
+        check(&e);
+        assert!(e.exists("Two(3,5)").unwrap());
+    }
 
     #[test]
     fn composite_buckets_are_backfilled_and_maintained_on_derived_rows() {

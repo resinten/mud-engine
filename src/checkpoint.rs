@@ -258,7 +258,7 @@ mod binary {
                 }
                 store.check(a)?;
             }
-            if !store.install_rule((head, body)) {
+            if store.install_rule((head, body)).is_none() {
                 return Err("duplicate checkpoint rule".into());
             }
         }

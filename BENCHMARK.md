@@ -206,3 +206,39 @@ Try two for expensive joins if wall time is the priority. Compare adds and
 removals separately with the subscriptions used in production. A large
 transaction alone does not predict a win. These are synthetic runs and
 the worker threshold of 128 is experimental.
+
+## Rule dependency indexes
+
+Run the [dispatch benchmark](python/benchmarks/dispatch.py) from this
+branch with each installed wheel. The same script works on main at
+`681eaa6` and on `perf/rule-dispatch`.
+
+```sh
+python python/benchmarks/dispatch.py --rules 4 64 512 --batch 512 --repeats 9
+```
+
+Each sample commits 512 additions to `Active`, then commits their
+retractions. Four rules each derive one row per input. Extra rules read
+an unrelated table, except in the final control where they read `Active`
+and join with an empty filter. That keeps the number of output rows
+constant. All rows are maintained, with subscriptions empty. Staging and
+result checks are outside the timer. The driver skips a warm-up pair.
+
+Local Linux x86-64, CPython 3.12, one thread, release wheels 0.1.2.dev2
+and 0.1.2.dev4. Times are medians of five runs' median add-plus-retract
+times. Each run has nine measured pairs per configuration.
+
+| Rules | Rules reading Active | Main (ms) | Indexed dispatch (ms) | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 4 | 4.84 | 3.69 | 1.31× |
+| 64 | 4 | 7.50 | 3.37 | 2.22× |
+| 512 | 4 | 33.65 | 4.59 | 7.33× |
+| 512 | 512 | 101.66 | 74.89 | 1.36× |
+
+The biggest gain came from skipping unrelated rules. Even in the final
+control, dispatch can skip work on derived tables and during rederivation.
+At 512 rules with four consumers, individual run medians ranged from
+26.37 to 37.51 ms on main and 3.87 to 6.59 ms on the branch. Smaller
+differences are sensitive to noise on the shared host. These synthetic
+timings exclude rule installation and removal. Removing a rule scans
+the affected tables' dependency lists.

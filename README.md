@@ -229,6 +229,10 @@ LD_LIBRARY_PATH=target/release ./client
 
 Transactions stage the last operation for each fact and rule. At commit,
 each visible insertion or deletion drives the matching rule body positions.
+Every table indexes the rules that read it, including each occurrence in
+a self-join. A separate list of rules that produce the table narrows the
+search for surviving proofs after deletion. Both lists update on rule
+edits and rebuild on checkpoint load. See the [rule dispatch benchmark](BENCHMARK.md#rule-dependency-indexes).
 Rows, index keys and variable bindings use world-local 32-bit IDs for typed
 values. Each relation has hash indexes on each column. Rust and Python
 callers can register additional composite indexes with `create_index`.

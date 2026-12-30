@@ -483,12 +483,14 @@ dependencies = [
  "foldhash",
  "getrandom",
  "indexmap",
+ "libc",
  "ratatui",
  "rayon",
  "serde_json",
  "smallvec",
  "tempfile",
  "unicode-width 0.2.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

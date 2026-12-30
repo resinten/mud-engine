@@ -214,6 +214,40 @@ queries stay valid. There is no checkpoint write or commit delta. The
 allocator may reuse freed memory within the process. A direct call during
 a transaction raises `EngineError` and leaves that transaction open.
 
+## Commit profiling
+
+```python
+from resinten_mud import Engine
+
+world = Engine()
+world.execute("Out(t, x) :- Request(t, x), Watch(t, x, _)")
+keys = [(t, x) for t in range(16) for x in range(16)]
+world.apply_facts(add=[("Watch", t, x, 0) for t, x in keys])
+
+world.set_profiling(True)
+delta = world.apply_facts(add=[("Request", t, x) for t, x in keys])
+p = world.last_profile()
+print(p["candidate_rows"], p["index_suggestions"])
+world.set_profiling(False)
+```
+
+This example visits 4,096 candidates. Adding
+`world.create_index("Watch", [0, 1])` before the requests reduces that to
+256. Suggestions are advisory and can increase memory and write costs.
+
+Profiling defaults to off. Check `world.profiling` and change it between
+transactions. `last_profile()` returns a fresh dictionary for the latest
+successful commit or `None`. A rollback, failed batch or query leaves it
+unchanged. `reset_profile()` clears it while keeping profiling enabled.
+Disabling or successfully loading a checkpoint also clears it.
+
+The [Rust field reference](../README.md#reading-a-profile)
+describes the shared counters and timings. Python adds `python_input_ns`
+for extracting structured tuples in `apply_facts` (zero for text calls)
+and `python_output_ns` for building the Python delta. These timings and
+`staging_ns` are separate from `commit_ns`. Time the whole call with
+`perf_counter_ns()` to include binding overhead and report construction.
+
 ## Experimental commit threads
 
 ```python

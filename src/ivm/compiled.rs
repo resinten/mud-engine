@@ -137,6 +137,7 @@ impl Plan {
         &self,
         store: &Store,
         delta: Option<(usize, &Row, &'d Changes<'d>)>,
+        obs: &mut impl Observer,
         emit: &mut impl FnMut(Tuple),
     ) {
         let mut slots = [0; SLOTS];
@@ -168,6 +169,7 @@ impl Plan {
             &mut steps,
             &mut slots,
             delta.map(|(i, _, changes)| (i, changes)),
+            obs,
             emit,
         );
     }
@@ -177,10 +179,12 @@ impl Plan {
         steps: &mut [Step<'_>],
         slots: &mut Slots,
         delta: Option<(usize, &Changes<'_>)>,
+        obs: &mut impl Observer,
         emit: &mut impl FnMut(Tuple),
     ) {
         if steps.is_empty() {
             let row = self.head.1.iter().map(|term| read(term, slots)).collect();
+            obs.derived();
             emit(Tuple(self.head.0.clone(), row));
             return;
         }
@@ -188,6 +192,10 @@ impl Plan {
             return;
         };
         let (step, rest) = steps.split_first_mut().unwrap();
+        obs.candidates(rows.len());
+        obs.probe(step.pattern, step.table, rows, |c| {
+            (step.known & (1 << c) != 0).then(|| read(&step.pattern.1[c], slots))
+        });
         let writes = self.anchors[step.position].writes & !step.known;
         for row in rows {
             // Original body order assigns each changed witness exactly once.
@@ -197,7 +205,7 @@ impl Plan {
                 continue;
             }
             if bind(step.pattern, writes, row, slots) {
-                self.join_steps(rest, slots, delta, emit);
+                self.join_steps(rest, slots, delta, obs, emit);
             }
         }
     }
@@ -214,10 +222,10 @@ mod tests {
             assert_eq!(plan.anchors.len(), plan.body.len());
             let mut proofs = Vec::new();
             let mut compiled = Vec::new();
-            store.derive(plan, Walk::Proofs, plan.empty(), &mut |item| {
+            store.derive(plan, Walk::Proofs, plan.empty(), &mut (), &mut |item| {
                 proofs.push(item.1)
             });
-            plan.run(store, None, &mut |item| compiled.push(item.1));
+            plan.run(store, None, &mut (), &mut |item| compiled.push(item.1));
             proofs.sort_unstable();
             compiled.sort_unstable();
             assert_eq!(compiled, proofs);
@@ -241,12 +249,16 @@ mod tests {
                     for changes in &cases {
                         let mut expected = Vec::new();
                         if let Some(seed) = pattern.bind(plan.empty(), &delta.1) {
-                            store.derive(plan, Walk::Delta(i, changes), seed, &mut |item| {
-                                expected.push(item.1)
-                            });
+                            store.derive(
+                                plan,
+                                Walk::Delta(i, changes),
+                                seed,
+                                &mut (),
+                                &mut |item| expected.push(item.1),
+                            );
                         }
                         let mut actual = Vec::new();
-                        plan.run(store, Some((i, &delta.1, changes)), &mut |item| {
+                        plan.run(store, Some((i, &delta.1, changes)), &mut (), &mut |item| {
                             actual.push(item.1)
                         });
                         expected.sort_unstable();

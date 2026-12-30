@@ -62,8 +62,9 @@ impl Engine {
         }
         let mut candidate = read_store(path.as_ref())?;
         self.settings.restore(&mut candidate)?;
-        candidate.refresh_supports(true);
+        candidate.restore_supports();
         self.live = candidate;
+        self.reset_profile();
         #[cfg(feature = "debug-server")]
         self.stop_debug();
         Ok(())

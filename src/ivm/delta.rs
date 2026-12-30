@@ -54,6 +54,7 @@ impl Pending {
         mut self,
         store: &mut Store,
         pool: Option<&rayon::ThreadPool>,
+        obs: &mut impl Observer,
         mut record: impl FnMut(Tuple, bool),
     ) {
         // All producers of a row are settled before we inspect its net count,
@@ -64,7 +65,7 @@ impl Pending {
             for (a, n) in level {
                 if n < 0 {
                     let table = store.tables.get_mut(&a.0).unwrap();
-                    if table.lose(&a.1, n.unsigned_abs()) {
+                    if obs.lose(table, &a.1, n.unsigned_abs()) {
                         losses.push(a);
                     }
                 } else if n > 0 {
@@ -81,9 +82,9 @@ impl Pending {
                 self.push(next, a, sign);
             };
             for wave in losses.chunks(WAVE_MAX) {
-                store.propagate_wave(pool, wave, &mut |a| emit(store, a, -1));
+                store.propagate_wave(pool, wave, obs, &mut |a| emit(store, a, -1));
                 for a in wave {
-                    store.tables.get_mut(&a.0).unwrap().remove(&a.1);
+                    obs.remove(store.tables.get_mut(&a.0).unwrap(), &a.1);
                 }
             }
             for a in losses {
@@ -91,17 +92,17 @@ impl Pending {
             }
             let mut wave = Vec::new();
             for (a, n) in gains {
-                if store.tables.get_mut(&a.0).unwrap().gain(&a.1, n) {
+                if obs.gain(store.tables.get_mut(&a.0).unwrap(), &a.1, n) {
                     wave.push(a);
                     if wave.len() == WAVE_MAX {
-                        store.propagate_wave(pool, &wave, &mut |a| emit(store, a, 1));
+                        store.propagate_wave(pool, &wave, obs, &mut |a| emit(store, a, 1));
                         for a in wave.drain(..) {
                             record(a, true);
                         }
                     }
                 }
             }
-            store.propagate_wave(pool, &wave, &mut |a| emit(store, a, 1));
+            store.propagate_wave(pool, &wave, obs, &mut |a| emit(store, a, 1));
             for a in wave {
                 record(a, true);
             }

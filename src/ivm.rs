@@ -5,9 +5,11 @@ mod compiled;
 mod delta;
 mod prepared;
 pub use prepared::PreparedQuery;
+mod profile;
 mod support;
 use super::*;
 use delta::Pending;
+use profile::Observer;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -249,6 +251,7 @@ pub(super) struct Store {
 
 #[derive(Default)]
 pub(super) struct Batch {
+    pub(super) staging_ns: u64,
     pub(super) schema: Map<String, usize>,
     pub(super) facts: HashMap<Fact, bool>,
     rules: Map<Rule, bool>,
@@ -501,8 +504,9 @@ impl<'a, 'd> Frame<'a, 'd> {
         }
     }
 
-    fn advance(&mut self) -> Option<Binding> {
+    fn advance(&mut self, obs: &mut impl Observer) -> Option<Binding> {
         for row in self.rows.by_ref() {
+            obs.candidates(1);
             if self
                 .exclude
                 .is_some_and(|changes| changes.contains(&self.pattern.0, row))
@@ -608,6 +612,7 @@ impl Store {
         body: &[Pattern],
         walk: Walk<'_>,
         seed: Binding,
+        obs: &mut impl Observer,
         mut emit: impl FnMut(&Binding) -> bool,
     ) -> bool {
         let mut order = Vec::with_capacity(body.len());
@@ -620,6 +625,9 @@ impl Store {
             }
         }
         if order.is_empty() {
+            if !matches!(walk, Walk::Query) {
+                obs.derived();
+            }
             return emit(&seed);
         }
         let mut stack = Vec::with_capacity(order.len());
@@ -629,6 +637,9 @@ impl Store {
             if let Some(b) = next.take() {
                 let depth = stack.len();
                 if depth == order.len() {
+                    if !matches!(walk, Walk::Query) {
+                        obs.derived();
+                    }
                     if emit(&b) {
                         return true;
                     }
@@ -647,6 +658,7 @@ impl Store {
                     }
                     let (a, t, position) = order[depth];
                     if let Some(rows) = t.candidates(&a.1, &b) {
+                        obs.probe(a, t, rows, |c| a.1[c].bound(&b));
                         stack.push(Frame::new(a, b, rows, walk, position));
                     }
                 }
@@ -655,7 +667,7 @@ impl Store {
                 let Some(frame) = stack.last_mut() else {
                     return false;
                 };
-                next = frame.advance();
+                next = frame.advance(obs);
                 if next.is_none() {
                     stack.pop();
                 }
@@ -679,7 +691,13 @@ impl Store {
         let Some((patterns, vars)) = self.query_plan(body) else {
             return false;
         };
-        self.visit(&patterns, Walk::Query, vec![None; vars.len()], |_| true)
+        self.visit(
+            &patterns,
+            Walk::Query,
+            vec![None; vars.len()],
+            &mut (),
+            |_| true,
+        )
     }
 
     pub fn join(&self, body: &[Atom]) -> Vec<Value> {
@@ -688,14 +706,20 @@ impl Store {
         };
         // Preserve lexical ordering of bindings across different ID allocations.
         let mut matches = Set::new();
-        self.visit(&patterns, Walk::Query, vec![None; vars.len()], |b| {
-            matches.insert(
-                vars.values()
-                    .map(|&i| self.dict.literal(b[i].unwrap()))
-                    .collect::<Vec<_>>(),
-            );
-            false
-        });
+        self.visit(
+            &patterns,
+            Walk::Query,
+            vec![None; vars.len()],
+            &mut (),
+            |b| {
+                matches.insert(
+                    vars.values()
+                        .map(|&i| self.dict.literal(b[i].unwrap()))
+                        .collect::<Vec<_>>(),
+                );
+                false
+            },
+        );
         matches
             .into_iter()
             .map(|values| {
@@ -709,8 +733,15 @@ impl Store {
             .collect()
     }
 
-    fn derive(&self, plan: &Plan, walk: Walk<'_>, seed: Binding, emit: &mut impl FnMut(Tuple)) {
-        self.visit(&plan.body, walk, seed, |b| {
+    fn derive(
+        &self,
+        plan: &Plan,
+        walk: Walk<'_>,
+        seed: Binding,
+        obs: &mut impl Observer,
+        emit: &mut impl FnMut(Tuple),
+    ) {
+        self.visit(&plan.body, walk, seed, obs, |b| {
             let mut row = Row::with_capacity(plan.head.1.len());
             row.extend(
                 plan.head
@@ -723,39 +754,50 @@ impl Store {
         });
     }
 
-    fn derive_all(&self, plan: &Plan, emit: &mut impl FnMut(Tuple)) {
-        if plan.anchors.is_empty() {
-            self.derive(plan, Walk::Proofs, plan.empty(), emit);
-        } else {
-            plan.run(self, None, emit);
-        }
+    fn derive_all(&self, plan: &Arc<Plan>, obs: &mut impl Observer, emit: &mut impl FnMut(Tuple)) {
+        obs.rule(plan, |obs| {
+            if plan.anchors.is_empty() {
+                self.derive(plan, Walk::Proofs, plan.empty(), obs, emit);
+            } else {
+                plan.run(self, None, obs, emit);
+            }
+        });
     }
 
-    fn propagate<'d>(&self, delta: &Tuple, changes: &'d Changes<'d>, emit: &mut impl FnMut(Tuple)) {
+    fn propagate<'d>(
+        &self,
+        delta: &Tuple,
+        changes: &'d Changes<'d>,
+        obs: &mut impl Observer,
+        emit: &mut impl FnMut(Tuple),
+    ) {
         for (plan, i) in self.tables[&delta.0].consumers.candidates(&delta.1) {
-            if !plan.anchors.is_empty() {
-                plan.run(self, Some((*i, &delta.1, changes)), emit);
-            } else if let Some(seed) = plan.body[*i].bind(plan.empty(), &delta.1) {
-                self.derive(plan, Walk::Delta(*i, changes), seed, emit);
-            }
+            obs.rule(plan, |obs| {
+                if !plan.anchors.is_empty() {
+                    plan.run(self, Some((*i, &delta.1, changes)), obs, emit);
+                } else if let Some(seed) = plan.body[*i].bind(plan.empty(), &delta.1) {
+                    self.derive(plan, Walk::Delta(*i, changes), seed, obs, emit);
+                }
+            });
         }
     }
 
     // Workers share an immutable view of the indexes and own their output
     // queues. Only the caller mutates tables between waves.
-    fn propagate_wave(
+    fn propagate_wave<P: Observer>(
         &self,
         pool: Option<&rayon::ThreadPool>,
         wave: &[Tuple],
+        obs: &mut P,
         emit: &mut impl FnMut(Tuple),
     ) {
         let changes = Changes::Wave(wave, Default::default());
         if let [delta] = wave {
-            return self.propagate(delta, &Changes::One(delta), emit);
+            return self.propagate(delta, &Changes::One(delta), obs, emit);
         }
         let Some(pool) = pool.filter(|_| wave.len() >= PARALLEL_MIN) else {
             for delta in wave {
-                self.propagate(delta, &changes, emit);
+                self.propagate(delta, &changes, obs, emit);
             }
             return;
         };
@@ -764,24 +806,28 @@ impl Store {
             wave.par_chunks(chunk)
                 .map(|part| {
                     let mut local = Vec::new();
+                    let mut worker = P::default();
                     for delta in part {
-                        self.propagate(delta, &changes, &mut |a| local.push(a));
+                        self.propagate(delta, &changes, &mut worker, &mut |a| local.push(a));
                     }
-                    local
+                    (local, worker)
                 })
                 .collect()
         });
-        for output in outputs {
+        for (output, worker) in outputs {
+            obs.merge_worker(worker);
             output.into_iter().for_each(&mut *emit);
         }
     }
 
-    fn supported(&self, a: &Tuple) -> bool {
+    fn supported(&self, a: &Tuple, obs: &mut impl Observer) -> bool {
         self.tables[&a.0].recursive
             && self.tables[&a.0].producers.candidates(&a.1).any(|plan| {
-                plan.head
-                    .bind(plan.empty(), &a.1)
-                    .is_some_and(|seed| self.visit(&plan.body, Walk::Query, seed, |_| true))
+                plan.head.bind(plan.empty(), &a.1).is_some_and(|seed| {
+                    obs.rule(plan, |obs| {
+                        self.visit(&plan.body, Walk::Query, seed, obs, |_| true)
+                    })
+                })
             })
     }
 
@@ -806,7 +852,13 @@ impl Store {
         )
     }
 
-    pub fn commit(&mut self, batch: Batch, settings: &Settings) -> Value {
+    fn commit<P: Observer>(&mut self, batch: Batch, settings: &Settings, obs: &mut P) -> Value {
+        let start = obs.start();
+        if let Some(s) = obs.stats() {
+            s.staging_ns = batch.staging_ns;
+            s.facts = batch.facts.len();
+            s.rules = batch.rules.len();
+        }
         for (name, arity) in batch.schema {
             self.tables.entry(name.clone()).or_insert_with(|| {
                 let mut t = Table::new(arity);
@@ -842,6 +894,7 @@ impl Store {
                 }
             }
         }
+        obs.finish(start, |s| &mut s.input_ns);
         let mut pending = Pending::new(self, &mut remove, &mut insert, batch.rules.is_empty());
         let mut changed_rules = false;
         let mut new_rules = vec![];
@@ -850,7 +903,8 @@ impl Store {
                 new_rules.push(rule);
             } else if let Some(plan) = self.uninstall_rule(&rule) {
                 changed_rules = true;
-                self.derive_all(&plan, &mut |a| remove.push_back(a));
+                obs.retire(&rule, &plan);
+                self.derive_all(&plan, obs, &mut |a| remove.push_back(a));
             }
         }
         // Enumerate lost proofs before removing their last visible input.
@@ -863,9 +917,9 @@ impl Store {
         };
         let mut removed = HashSet::new();
         let mut rederive = false;
-        let mut retract = |store: &mut Store, a: Tuple| {
+        let mut retract = |store: &mut Store, a: Tuple, obs: &mut P| {
             let table = store.tables.get_mut(&a.0).unwrap();
-            table.remove(&a.1);
+            obs.remove(table, &a.1);
             rederive |= table.recursive;
             if table.recursive || visible(&a) {
                 removed.insert(a);
@@ -873,53 +927,75 @@ impl Store {
         };
         let pool = settings.pool.as_ref().filter(|_| !self.rules.is_empty());
         // Consume every lost support before deduplicating visible changes.
-        let retractable =
-            |store: &mut Store, a: &Tuple| store.tables.get_mut(&a.0).unwrap().lose(&a.1, 1);
+        let retractable = |store: &mut Store, a: &Tuple, obs: &mut P| {
+            obs.lose(store.tables.get_mut(&a.0).unwrap(), &a.1, 1)
+        };
         while !remove.is_empty() {
             if let Some(pool) = pool.filter(|_| remove.len() >= PARALLEL_MIN) {
                 // Deduplicate while every old input is still visible. Removing
                 // even one early could hide a lost proof from another worker.
                 let distinct: HashSet<_> = remove
                     .drain(..remove.len().min(WAVE_MAX))
-                    .filter(|a| retractable(self, a))
+                    .filter(|a| retractable(self, a, obs))
                     .collect();
                 let wave: Vec<_> = distinct.into_iter().collect();
-                self.propagate_wave(Some(pool), &wave, &mut |a| {
+                self.propagate_wave(Some(pool), &wave, obs, &mut |a| {
                     pending.route(self, a, -1, &mut remove)
                 });
                 for a in wave {
-                    retract(self, a);
+                    retract(self, a, obs);
                 }
             } else {
                 let a = remove.pop_front().unwrap();
-                if retractable(self, &a) {
-                    self.propagate(&a, &Changes::One(&a), &mut |item| {
+                if retractable(self, &a, obs) {
+                    self.propagate(&a, &Changes::One(&a), obs, &mut |item| {
                         pending.route(self, item, -1, &mut remove)
                     });
-                    retract(self, a);
+                    retract(self, a, obs);
                 }
             }
         }
 
         // Only check surviving proofs after all overdeletions are complete.
         if rederive {
+            let start = obs.start();
+            let before = insert.len();
             if let Some(pool) = pool.filter(|_| removed.len() >= PARALLEL_MIN) {
-                let restored: Vec<_> = pool.install(|| {
+                let (restored, work) = pool.install(|| {
                     removed
                         .par_iter()
-                        .filter(|a| self.supported(a))
-                        .cloned()
-                        .collect()
+                        .fold(
+                            || (Vec::new(), P::default()),
+                            |(mut rows, mut worker), a| {
+                                if self.supported(a, &mut worker) {
+                                    rows.push(a.clone());
+                                }
+                                (rows, worker)
+                            },
+                        )
+                        .reduce(
+                            || (Vec::new(), P::default()),
+                            |(mut rows, mut left), (other, right)| {
+                                rows.extend(other);
+                                left.merge_worker(right);
+                                (rows, left)
+                            },
+                        )
                 });
+                obs.merge_worker(work);
                 insert.extend(restored);
             } else {
-                insert.extend(removed.iter().filter(|a| self.supported(a)).cloned());
+                insert.extend(removed.iter().filter(|a| self.supported(a, obs)).cloned());
             }
+            if let Some(s) = obs.stats() {
+                s.restored = insert.len() - before;
+            }
+            obs.finish(start, |s| &mut s.rederive_ns);
         }
         for rule in new_rules {
             if let Some(plan) = self.install_rule(rule) {
                 changed_rules = true;
-                self.derive_all(&plan, &mut |a| insert.push_back(a));
+                self.derive_all(&plan, obs, &mut |a| insert.push_back(a));
             }
         }
         // Recursive rederivation may need rows hidden by subscriptions.
@@ -939,23 +1015,23 @@ impl Store {
                 // work even when their deltas go to different workers.
                 let wave: Vec<_> = insert
                     .drain(..insert.len().min(WAVE_MAX))
-                    .filter(|a| self.tables.get_mut(&a.0).unwrap().gain(&a.1, 1))
+                    .filter(|a| obs.gain(self.tables.get_mut(&a.0).unwrap(), &a.1, 1))
                     .collect();
-                self.propagate_wave(Some(pool), &wave, &mut |a| {
+                self.propagate_wave(Some(pool), &wave, obs, &mut |a| {
                     pending.route(self, a, 1, &mut insert)
                 });
                 wave.into_iter().for_each(&mut record);
             } else {
                 let a = insert.pop_front().unwrap();
-                if self.tables.get_mut(&a.0).unwrap().gain(&a.1, 1) {
-                    self.propagate(&a, &Changes::One(&a), &mut |item| {
+                if obs.gain(self.tables.get_mut(&a.0).unwrap(), &a.1, 1) {
+                    self.propagate(&a, &Changes::One(&a), obs, &mut |item| {
                         pending.route(self, item, 1, &mut insert)
                     });
                     record(a);
                 }
             }
         }
-        pending.flush(self, pool, |a, add| {
+        pending.flush(self, pool, obs, |a, add| {
             if visible(&a) {
                 if add {
                     added.push(a);
@@ -965,11 +1041,17 @@ impl Store {
             }
         });
         if changed_rules {
-            self.refresh_supports(false);
+            self.refresh_supports(false, obs);
+        }
+        let start = obs.start();
+        if let Some(s) = obs.stats() {
+            s.added = added.len();
+            s.removed = removed.len();
         }
         let mut result = serde_json::Map::new();
         result.insert("added".into(), self.encode(added));
         result.insert("removed".into(), self.encode(removed.into_iter().collect()));
+        obs.finish(start, |s| &mut s.output_ns);
         Value::Object(result)
     }
 }

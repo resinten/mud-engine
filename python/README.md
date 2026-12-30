@@ -97,6 +97,50 @@ engine.subscribe_all()
 Run `python python/benchmarks/tenant.py` from the repository root using
 each installed wheel to compare commit and lookup timings.
 
+## Bulk lookups
+
+Use a single call for a batch of probes against one committed table or
+derived view. Both methods accept iterables of tuples and preserve the
+order of the inputs, including duplicates and misses.
+
+```python
+from resinten_mud import Engine
+
+engine = Engine()
+engine.create_index("Watch", [0, 1])
+engine.execute("Out(x,y) :- Watch(x,y,_)")
+engine.apply_facts(add=[
+    ("Watch", "x", "y", "out2"),
+    ("Watch", "x", "y", "out1"),
+    ("Watch", "b", "c", "out3"),
+])
+
+keys = [("x", "y"), ("z", "a"), ("b", "c")]
+assert engine.contains_many("Out", keys) == [True, False, True]
+assert engine.query_many("Watch", [(x, y, None) for x, y in keys]) == [
+    [("out1",), ("out2",)], [], [("out3",)]
+]
+assert engine.query_many("Watch", [(None, "c", None)]) == [[("b", "out3")]]
+```
+
+* `contains_many(table, rows)` probes the row hash set. Supply a string or
+  signed 64-bit integer for every column.
+* `query_many(table, patterns)` returns one list of matching tuples per
+  pattern. Each `None` selects an independent output column, in left-to-right
+  order. Patterns in a batch may select different columns. A fully bound
+  hit returns `[()]` for that pattern. Every miss returns `[]`. Matches are
+  sorted by the canonical literal spellings of the projected values.
+* An unknown table produces misses. Incorrect arity on a known table raises
+  `EngineError`. Reads during a transaction see the last committed state.
+* The engine uses available single-column and composite indexes on bound
+  values. All-`None` patterns read the full table. Results are materialized
+  in memory, so split very large batches if each pattern has many matches.
+
+For a multi-table join, define a view once, index its lookup columns and
+use the view name as `table`. Both methods borrow text from the input
+tuples and release the GIL while Rust runs the batch. To compare against
+individual calls run `python python/benchmarks/bulk.py`.
+
 ## Experimental commit threads
 
 ```python

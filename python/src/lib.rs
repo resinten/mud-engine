@@ -43,16 +43,46 @@ fn convert(py: Python<'_>, value: Value) -> PyResult<Py<PyAny>> {
     }
 }
 
-fn scalar(value: Bound<'_, PyAny>) -> PyResult<mud::Scalar> {
+fn borrowed_scalar<'a>(value: Borrowed<'a, '_, PyAny>) -> PyResult<mud::ScalarRef<'a>> {
     if value.is_instance_of::<PyString>() {
-        Ok(mud::Scalar::Text(value.extract()?))
+        Ok(mud::ScalarRef::Text(value.extract()?))
     } else if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() {
-        Ok(mud::Scalar::Int(value.extract()?))
+        Ok(mud::ScalarRef::Int(value.extract()?))
     } else {
         Err(PyTypeError::new_err(
             "fact values must be strings or signed 64-bit integers",
         ))
     }
+}
+
+fn scalar(value: Bound<'_, PyAny>) -> PyResult<mud::Scalar> {
+    Ok(match borrowed_scalar(value.as_borrowed())? {
+        mud::ScalarRef::Text(s) => mud::Scalar::Text(s.to_owned()),
+        mud::ScalarRef::Int(n) => mud::Scalar::Int(n),
+    })
+}
+
+// Hold references to the immutable tuples, including those yielded by
+// generators, so their strings stay alive while the GIL is released.
+fn tuples<'py>(rows: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyTuple>>> {
+    rows.try_iter()?
+        .map(|item| Ok(item?.cast_into::<PyTuple>()?))
+        .collect()
+}
+
+fn input_rows<'a, 'py, T>(
+    rows: &'a [Bound<'py, PyTuple>],
+    field: impl Fn(Borrowed<'a, 'py, PyAny>) -> PyResult<T>,
+) -> PyResult<Vec<Vec<T>>> {
+    let mut inputs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut fields = Vec::with_capacity(row.len());
+        for v in row.iter_borrowed() {
+            fields.push(field(v)?);
+        }
+        inputs.push(fields);
+    }
+    Ok(inputs)
 }
 
 fn facts(rows: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<mud::Fact>> {
@@ -166,6 +196,54 @@ impl Engine {
         self.world
             .contains(table, &fields)
             .map_err(EngineError::new_err)
+    }
+
+    /// Test complete row tuples in order with a single batch of hash probes.
+    fn contains_many(
+        &self,
+        py: Python<'_>,
+        table: &str,
+        rows: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<bool>> {
+        let rows = tuples(rows)?;
+        let inputs = input_rows(&rows, borrowed_scalar)?;
+        py.detach(|| self.world.contains_many(table, &inputs))
+            .map_err(EngineError::new_err)
+    }
+
+    /// Return a list of matching tuples per pattern. Each None projects one column.
+    fn query_many<'py>(
+        &self,
+        py: Python<'py>,
+        table: &str,
+        patterns: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let patterns = tuples(patterns)?;
+        let inputs = input_rows(&patterns, |v| {
+            if v.is_none() {
+                Ok(None)
+            } else {
+                borrowed_scalar(v).map(Some)
+            }
+        })?;
+        let groups = py
+            .detach(|| self.world.query_many(table, &inputs))
+            .map_err(EngineError::new_err)?;
+        drop(inputs);
+        drop(patterns);
+        let result = PyList::empty(py);
+        for group in groups {
+            let matches = PyList::empty(py);
+            for row in group {
+                let fields = row.into_iter().map(|field| match field {
+                    mud::Scalar::Text(s) => PyString::new(py, s).into_any(),
+                    mud::Scalar::Int(n) => n.into_pyobject(py).unwrap().into_any(),
+                });
+                matches.append(PyTuple::new(py, fields)?)?;
+            }
+            result.append(matches)?;
+        }
+        Ok(result)
     }
 
     /// Create a zero-based equality index for joins and queries.

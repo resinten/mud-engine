@@ -251,6 +251,22 @@ your workload before running it on the rendering thread.
 
 Checkpoints are explicit. There is no automatic saving. The optional local debug server is disabled by default.
 
+## Bulk reads
+
+`contains_many` checks complete rows in one batch. `query_many` returns one
+group per pattern and projects every unbound column in column order.
+Both use committed rows, including derived views. See the [Python examples](python/README.md#bulk-lookups).
+
+```rust
+use mud::ScalarRef::Text;
+
+let hits = world.contains_many("Out", &[vec![Text("x"), Text("y")]])?;
+let groups = world.query_many("Watch", &[vec![Some(Text("x")), None, None]])?;
+```
+
+Rust inputs use borrowed `ScalarRef` values. Projected values borrow from
+the engine. Consume or copy them before mutating the world.
+
 ## Experimental parallel commits
 
 ```rust

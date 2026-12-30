@@ -7,7 +7,7 @@ mod debug;
 pub use checkpoint::CheckpointFormat;
 mod facts;
 use facts::{Dictionary, Id, Row, Settings};
-pub use facts::{Fact, Scalar};
+pub use facts::{Fact, Scalar, ScalarRef};
 mod ivm;
 use ivm::{Batch, Store};
 mod ffi;

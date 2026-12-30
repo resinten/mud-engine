@@ -3,6 +3,8 @@ mod compact;
 pub use compact::Compaction;
 mod compiled;
 mod delta;
+#[cfg(test)]
+mod join_order_tests;
 mod prepared;
 pub use prepared::PreparedQuery;
 mod profile;
@@ -464,6 +466,55 @@ enum Walk<'a> {
     Delta(usize, &'a Changes<'a>),
 }
 
+// The original position determines witness ownership even when the order changes.
+type JoinInput<'a> = (&'a Pattern, &'a Table, usize);
+
+// Probe the live indexes instead of maintaining a second set of histograms.
+// With no bound columns the estimate is table cardinality. Otherwise it is
+// the exact number of candidates before residual equality and wave checks.
+// Keep a narrow probe on later bindings to avoid re-costing common point joins.
+const REPLAN_ABOVE: usize = 8;
+
+#[inline]
+fn choose_join<'a>(
+    remaining: &[JoinInput<'a>],
+    binding: &Binding,
+    first: bool,
+) -> (usize, Option<&'a Bucket>) {
+    select_join(remaining.len(), first, |i| {
+        let (atom, table, _) = remaining[i];
+        table.candidates(&atom.1, binding)
+    })
+}
+
+// Both walkers retain the winning bucket so the next step need not probe twice.
+#[inline]
+fn select_join<'a>(
+    count: usize,
+    first: bool,
+    probe: impl Fn(usize) -> Option<&'a Bucket>,
+) -> (usize, Option<&'a Bucket>) {
+    let mut best = 0;
+    let mut rows = probe(0);
+    if count > 1 && (first || rows.is_some_and(|r| r.len() > REPLAN_ABOVE)) {
+        let mut cost = rows.map_or(0, Bucket::len);
+        for i in 1..count {
+            // Keep a miss first for the next binding, but always probe it anew.
+            if cost == 0 {
+                break;
+            }
+            let other = probe(i);
+            let size = other.map_or(0, Bucket::len);
+            if size < cost {
+                best = i;
+                cost = size;
+                rows = other;
+            }
+        }
+    }
+    (best, rows)
+}
+
 // A join level holds only the remaining candidates for its current input.
 struct Frame<'a, 'd> {
     pattern: &'a Pattern,
@@ -644,20 +695,17 @@ impl Store {
                         return true;
                     }
                 } else {
-                    // Order each new level by the first binding reaching it.
-                    // Later bindings still probe their own smallest buckets.
-                    if depth == planned && depth + 1 < order.len() {
-                        let best = (depth..order.len())
-                            .min_by_key(|&i| {
-                                let (a, t, _) = order[i];
-                                t.candidates(&a.1, &b).map_or(0, Bucket::len)
-                            })
-                            .unwrap();
-                        order.swap(depth, best);
+                    let (best, rows) = choose_join(&order[depth..], &b, depth == planned);
+                    if best != 0 {
+                        // Only reorder the unvisited suffix. A different winner
+                        // can change which variables are bound at deeper levels.
+                        order.swap(depth, depth + best);
+                        planned = depth + 1;
+                    } else if depth == planned {
                         planned += 1;
                     }
                     let (a, t, position) = order[depth];
-                    if let Some(rows) = t.candidates(&a.1, &b) {
+                    if let Some(rows) = rows {
                         obs.probe(a, t, rows, |c| a.1[c].bound(&b));
                         stack.push(Frame::new(a, b, rows, walk, position));
                     }

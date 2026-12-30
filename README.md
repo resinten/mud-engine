@@ -305,6 +305,13 @@ this path automatically. Other rules use the general iterative evaluator.
 Both paths support the same syntax and checkpoint format. See the
 [rule join benchmark](BENCHMARK.md#compiled-rule-joins).
 
+Join order adapts automatically during rule propagation, ad hoc queries and
+prepared queries. When different keys have very different numbers of matches,
+the engine can switch which relation it probes first. It uses the current
+table and index bucket sizes, so commits, index changes and checkpoint loads
+need no statistics refresh. This requires no changes to rules, callers or
+checkpoints. See [join order measurements](BENCHMARK.md#adaptive-join-order).
+
 The engine uses randomized FoldHash for internal ID indexes and row sets.
 The symbol dictionary, external strings and staged facts retain their
 existing hashers. Hash values are local to the running engine. Checkpoint

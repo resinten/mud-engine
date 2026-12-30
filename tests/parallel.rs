@@ -121,3 +121,89 @@ fn mixed_commit_joins_two_derived_inputs_across_wave_boundaries() {
     assert_eq!(lost["removed"], first["added"]);
     assert!(!e.exists("Out(_)").unwrap());
 }
+
+#[test]
+fn changing_join_order_preserves_witnesses_across_anchors_and_loads() {
+    let mut e = Engine::with_threads(2).unwrap();
+    e.subscribe(vec!["Out".into()]).unwrap();
+    // Keep the delta anchor between two possible probe targets. Only the
+    // original rule positions can determine who owns a multi-change witness.
+    let body = "L(t,x,v,_), Request(t), Key(t,x), R(t,x,v)";
+    let rule = format!("Out(t,x,v) :- {body}");
+    let query = e.prepare(body, &["t"]).unwrap();
+    e.execute(&rule).unwrap();
+    let mut data = Vec::new();
+    let keys = || {
+        (0..128)
+            .map(|x| Fact("Key".into(), vec![Int(0), Int(x)]))
+            .collect::<Vec<_>>()
+    };
+    let request = || Fact("Request".into(), vec![Int(0)]);
+    let left = |x, v, id| Fact("L".into(), vec![Int(0), Int(x), Int(v), Int(id)]);
+    let right = |x, v| Fact("R".into(), vec![Int(0), Int(x), Int(v)]);
+    for x in 0..128 {
+        // Two supports projecting to one result. Extra rows never match.
+        data.extend([left(x, 0, 0), left(x, 0, 1), right(x, 0)]);
+        for i in 1..=16 {
+            data.push(if x % 2 == 0 {
+                left(x, i, 0)
+            } else {
+                right(x, -i)
+            });
+        }
+    }
+    data.extend(keys());
+    e.apply_facts(data, vec![]).unwrap();
+    for name in ["L", "R"] {
+        e.create_index(name, vec![0, 1]).unwrap();
+        e.create_index(name, vec![0, 1, 2]).unwrap();
+    }
+    e.set_profiling(true).unwrap();
+    let delta = e.apply_facts(vec![request()], vec![]).unwrap();
+    // Each key visits its Key row. Even keys probe one R then two L rows.
+    // Odd keys probe two L rows, each of which probes the same single R.
+    assert_eq!(e.last_profile().unwrap()["candidate_rows"], 64 * (4 + 5));
+    e.set_profiling(false).unwrap();
+    assert_eq!(delta["added"].as_array().unwrap().len(), 128);
+    let check = |e: &mut Engine| {
+        let expected = e.execute("?Key(t,x)").unwrap();
+        let rows = e.execute(&format!("?{body}")).unwrap();
+        assert_eq!(rows, e.execute("?Out(t,x,v)").unwrap());
+        assert_eq!(rows["rows"].as_array().unwrap().len(), 128);
+        let prepared = query.query(e, &[mud::ScalarRef::Int(0)]).unwrap();
+        assert_eq!(prepared.len(), 128);
+        for (i, row) in prepared.iter().enumerate() {
+            assert_eq!(*row[0], Int(0));
+            assert_eq!(*row[1], Int(expected["rows"][i]["x"].as_i64().unwrap()));
+        }
+    };
+    check(&mut e);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("skew.mud");
+    e.save(&path).unwrap();
+    e.load(&path).unwrap();
+    check(&mut e);
+    let remove = |id| (0..128).map(|x| left(x, 0, id)).collect();
+    let first = e.apply_facts(vec![], remove(0)).unwrap();
+    assert_eq!(first, json!({"added":[],"removed":[]}));
+    check(&mut e);
+    // Remove both remaining partners and the request together, then add
+    // them in a single parallel wave. One later removal must clear Out.
+    let changes = || {
+        let mut batch: Vec<_> = remove(1);
+        batch.push(request());
+        batch.extend((0..128).map(|x| right(x, 0)));
+        batch
+    };
+    assert_eq!(
+        e.apply_facts(vec![], changes()).unwrap()["removed"],
+        delta["added"]
+    );
+    assert_eq!(e.apply_facts(changes(), vec![]).unwrap(), delta);
+    check(&mut e);
+    assert_eq!(
+        e.apply_facts(vec![], keys()).unwrap()["removed"],
+        delta["added"]
+    );
+    assert!(!e.exists("Out(_,_,_)").unwrap());
+}

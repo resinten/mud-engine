@@ -87,46 +87,35 @@ struct Step<'a> {
     position: usize,
     pattern: &'a Pattern,
     table: &'a Table,
-    known: u8,
     planned: bool,
 }
 
 impl<'a> Step<'a> {
-    fn probe(&self, slots: &Slots) -> Option<&'a Bucket> {
-        if self.known == 0 {
+    fn probe(&self, slots: &Slots, known: u8) -> Option<&'a Bucket> {
+        if known == 0 {
             return Some(&self.table.rows);
         }
         self.table
-            .bucket(|c| (self.known & (1 << c) != 0).then(|| read(&self.pattern.1[c], slots)))
+            .bucket(|c| (known & (1 << c) != 0).then(|| read(&self.pattern.1[c], slots)))
     }
 }
 
-// Preserve the interpreter's first-binding order for each delta. Resolve
-// the cheapest available index against the current data, even after backfill.
-fn select<'a>(steps: &mut [Step<'a>], anchors: &[Anchor], slots: &Slots) -> Option<&'a Bucket> {
-    let mut rows = steps[0].probe(slots);
-    if !steps[0].planned {
-        let mut best = 0;
-        let mut cost = rows.map_or(0, Bucket::len);
-        for (i, step) in steps.iter().enumerate().skip(1) {
-            if cost == 0 {
-                break;
-            }
-            let other = step.probe(slots);
-            let size = other.map_or(0, Bucket::len);
-            if size < cost {
-                best = i;
-                rows = other;
-                cost = size;
-            }
-        }
+// Binding masks belong to this prefix, never to a mutable step. Otherwise
+// moving a later input forward could read slots left by a previous sibling.
+type Known = [u8; INPUTS];
+
+fn select<'a>(steps: &mut [Step<'a>], known: &Known, slots: &Slots) -> Option<&'a Bucket> {
+    let (best, rows) = select_join(steps.len(), !steps[0].planned, |i| {
+        let step = &steps[i];
+        step.probe(slots, known[step.position])
+    });
+    if best != 0 {
         steps.swap(0, best);
-        steps[0].planned = true;
-        let added = &anchors[steps[0].position].probes;
         for step in &mut steps[1..] {
-            step.known |= added[step.position];
+            step.planned = false;
         }
     }
+    steps[0].planned = true;
     rows
 }
 
@@ -147,8 +136,9 @@ impl Plan {
             }
         }
         let mut steps = smallvec::SmallVec::<[Step<'_>; INPUTS]>::new();
+        let mut known = [0; INPUTS];
         for (position, pattern) in self.body.iter().enumerate() {
-            let known = match delta {
+            known[position] = match delta {
                 Some((i, _, _)) if i == position => continue,
                 Some((i, _, _)) => self.anchors[i].probes[position],
                 None => self.anchors[position].literals,
@@ -161,13 +151,13 @@ impl Plan {
                 position,
                 pattern,
                 table,
-                known,
                 planned: false,
             });
         }
         self.join_steps(
             &mut steps,
             &mut slots,
+            known,
             delta.map(|(i, _, changes)| (i, changes)),
             obs,
             emit,
@@ -178,6 +168,7 @@ impl Plan {
         &self,
         steps: &mut [Step<'_>],
         slots: &mut Slots,
+        mut known: Known,
         delta: Option<(usize, &Changes<'_>)>,
         obs: &mut impl Observer,
         emit: &mut impl FnMut(Tuple),
@@ -188,15 +179,18 @@ impl Plan {
             emit(Tuple(self.head.0.clone(), row));
             return;
         }
-        let Some(rows) = select(steps, &self.anchors, slots) else {
+        let Some(rows) = select(steps, &known, slots) else {
             return;
         };
         let (step, rest) = steps.split_first_mut().unwrap();
         obs.candidates(rows.len());
         obs.probe(step.pattern, step.table, rows, |c| {
-            (step.known & (1 << c) != 0).then(|| read(&step.pattern.1[c], slots))
+            (known[step.position] & (1 << c) != 0).then(|| read(&step.pattern.1[c], slots))
         });
-        let writes = self.anchors[step.position].writes & !step.known;
+        let writes = self.anchors[step.position].writes & !known[step.position];
+        for (mask, added) in known.iter_mut().zip(self.anchors[step.position].probes) {
+            *mask |= added;
+        }
         for row in rows {
             // Original body order assigns each changed witness exactly once.
             if delta.is_some_and(|(anchor, changes)| {
@@ -205,7 +199,7 @@ impl Plan {
                 continue;
             }
             if bind(step.pattern, writes, row, slots) {
-                self.join_steps(rest, slots, delta, obs, emit);
+                self.join_steps(rest, slots, known, delta, obs, emit);
             }
         }
     }

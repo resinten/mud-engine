@@ -9,6 +9,7 @@ mod facts;
 use facts::{Dictionary, Id, Row, Settings};
 pub use facts::{Fact, Scalar, ScalarRef};
 mod ivm;
+pub use ivm::PreparedQuery;
 use ivm::{Batch, Store};
 mod ffi;
 type Result<T> = std::result::Result<T, String>;

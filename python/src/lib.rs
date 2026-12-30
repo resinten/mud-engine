@@ -104,6 +104,84 @@ fn facts(rows: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<mud::Fact>> {
         .collect()
 }
 
+fn tuple_rows<'py>(py: Python<'py>, rows: Vec<Vec<&mud::Scalar>>) -> PyResult<Bound<'py, PyList>> {
+    let matches = PyList::empty(py);
+    for row in rows {
+        let fields = row.into_iter().map(|field| match field {
+            mud::Scalar::Text(s) => PyString::new(py, s).into_any(),
+            mud::Scalar::Int(n) => n.into_pyobject(py).unwrap().into_any(),
+        });
+        matches.append(PyTuple::new(py, fields)?)?;
+    }
+    Ok(matches)
+}
+
+fn tuple_groups<'py>(
+    py: Python<'py>,
+    groups: Vec<Vec<Vec<&mud::Scalar>>>,
+) -> PyResult<Bound<'py, PyList>> {
+    let result = PyList::empty(py);
+    for group in groups {
+        result.append(tuple_rows(py, group)?)?;
+    }
+    Ok(result)
+}
+
+/// A reusable join over the current committed data of its originating engine.
+#[pyclass(module = "resinten_mud", frozen)]
+struct PreparedQuery {
+    engine: Py<Engine>,
+    plan: mud::PreparedQuery,
+}
+
+#[pymethods]
+impl PreparedQuery {
+    #[getter]
+    fn parameters(&self) -> Vec<String> {
+        self.plan.parameters().to_vec()
+    }
+
+    #[getter]
+    fn columns(&self) -> Vec<String> {
+        self.plan.columns().to_vec()
+    }
+
+    /// Bind one string or integer per parameter and return distinct output tuples.
+    #[pyo3(signature=(*values))]
+    fn query<'py>(
+        &self,
+        py: Python<'py>,
+        values: &Bound<'py, PyTuple>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let inputs = values
+            .iter_borrowed()
+            .map(borrowed_scalar)
+            .collect::<PyResult<Vec<_>>>()?;
+        let engine = self.engine.try_borrow(py)?;
+        let world = &engine.world;
+        let rows = py
+            .detach(|| self.plan.query(world, &inputs))
+            .map_err(EngineError::new_err)?;
+        tuple_rows(py, rows)
+    }
+
+    /// Run a batch of parameter tuples in order, including empty result groups.
+    fn query_many<'py>(
+        &self,
+        py: Python<'py>,
+        rows: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let rows = tuples(rows)?;
+        let inputs = input_rows(&rows, borrowed_scalar)?;
+        let engine = self.engine.try_borrow(py)?;
+        let world = &engine.world;
+        let groups = py
+            .detach(|| self.plan.query_many(world, &inputs))
+            .map_err(EngineError::new_err)?;
+        tuple_groups(py, groups)
+    }
+}
+
 /// One independent, in-memory MUD world.
 #[pyclass(module = "resinten_mud")]
 struct Engine {
@@ -231,19 +309,26 @@ impl Engine {
             .map_err(EngineError::new_err)?;
         drop(inputs);
         drop(patterns);
-        let result = PyList::empty(py);
-        for group in groups {
-            let matches = PyList::empty(py);
-            for row in group {
-                let fields = row.into_iter().map(|field| match field {
-                    mud::Scalar::Text(s) => PyString::new(py, s).into_any(),
-                    mud::Scalar::Int(n) => n.into_pyobject(py).unwrap().into_any(),
-                });
-                matches.append(PyTuple::new(py, fields)?)?;
-            }
-            result.append(matches)?;
-        }
-        Ok(result)
+        tuple_groups(py, groups)
+    }
+
+    /// Compile a join once. Parameters name existing variables in argument order.
+    #[pyo3(signature=(pattern, parameters=None))]
+    fn prepare(
+        slf: PyRef<'_, Self>,
+        pattern: &str,
+        parameters: Option<Vec<String>>,
+    ) -> PyResult<PreparedQuery> {
+        let names = parameters.unwrap_or_default();
+        let inputs = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let plan = slf
+            .world
+            .prepare(pattern, &inputs)
+            .map_err(EngineError::new_err)?;
+        Ok(PreparedQuery {
+            engine: slf.into(),
+            plan,
+        })
     }
 
     /// Create a zero-based equality index for joins and queries.
@@ -327,6 +412,7 @@ impl Engine {
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Engine>()?;
+    m.add_class::<PreparedQuery>()?;
     m.add("EngineError", m.py().get_type::<EngineError>())?;
     m.add(
         "__version__",

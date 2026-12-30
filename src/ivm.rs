@@ -1,5 +1,7 @@
 //! Incremental maintenance with support counts and recursive delete/rederive.
 mod delta;
+mod prepared;
+pub use prepared::PreparedQuery;
 mod support;
 use super::*;
 use delta::Pending;

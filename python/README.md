@@ -141,10 +141,54 @@ assert engine.query_many("Watch", [(None, "c", None)]) == [[("b", "out3")]]
   values. All-`None` patterns read the full table. Results are materialized
   in memory, so split very large batches if each pattern has many matches.
 
-For a multi-table join, define a view once, index its lookup columns and
-use the view name as `table`. Both methods borrow text from the input
-tuples and release the GIL while Rust runs the batch. To compare against
-individual calls run `python python/benchmarks/bulk.py`.
+Both methods borrow text from the input tuples and release the GIL while
+Rust runs the batch. To compare against individual calls run
+`python python/benchmarks/bulk.py`.
+
+## Prepared queries
+
+Use a prepared query for a repeated lookup or join with changing inputs.
+Use a materialized view if the engine should maintain results at commit
+time or send you changes through subscriptions.
+
+```python
+from resinten_mud import Engine
+
+engine = Engine()
+plan = engine.prepare("Watch(t,x,tag), Allowed(t,tag)", ["t", "x"])
+engine.create_index("Watch", [0, 1])
+engine.apply_facts([
+    ("Watch", "a", "door", "open"),
+    ("Watch", "a", "door", "lock"),
+    ("Allowed", "a", "open"),
+])
+
+assert plan.parameters == ["t", "x"]
+assert plan.columns == ["tag"]
+assert plan.query("a", "door") == [("open",)]
+assert plan.query_many([("a", "door"), ("a", "window")]) == [[("open",)], []]
+```
+
+- Name input variables in the order you will pass their values. Each name
+  must appear in the query and may only be listed once. Pass strings or
+  signed 64-bit integers directly, including text containing quotes.
+  `None` and booleans are invalid. With no inputs, use `plan.query()`.
+- Other named variables are returned in lexical name order. Use
+  `plan.columns` to interpret each tuple. Repeated variables enforce
+  equality. Each `_` ignores a column independently. Results are distinct
+  and sorted by canonical literal spelling. With no output variables,
+  a successful match returns `[()]` and a miss returns `[]`.
+- `plan.query_many(rows)` accepts an iterable of parameter tuples in one
+  Python call. Duplicate inputs and empty result groups keep their places.
+  Split large batches if the results may be large.
+- A Python plan keeps its engine alive. It reads the latest committed
+  state, including new facts, rules and indexes. Missing tables and values
+  give empty results. After a checkpoint load, the plan uses the replacement
+  data. An incompatible table arity raises `EngineError` until a compatible
+  world is loaded. Plans are local handles and are omitted from checkpoints.
+
+Run `python python/benchmarks/prepared.py` to compare preparation, text
+queries, single prepared calls and batches.
 
 ## Experimental commit threads
 

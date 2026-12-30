@@ -314,6 +314,38 @@ let groups = world.query_many("Watch", &[vec![Some(Text("x")), None, None]])?;
 Rust inputs use borrowed `ScalarRef` values. Projected values borrow from
 the engine. Consume or copy them before mutating the world.
 
+## Prepared queries
+
+Use `prepare` when the same query runs repeatedly with different inputs.
+It parses the query once and reuses the join patterns. Each execution reads
+current committed data through the available indexes.
+
+```rust
+use mud::{Engine, ScalarRef::Text};
+
+let mut world = Engine::default();
+let plan = world.prepare("Watch(t,x,k), Allowed(t,k)", &["t", "x"])?;
+world.execute(r#"Watch("a","door","open")"#)?;
+world.execute(r#"Allowed("a","open")"#)?;
+assert_eq!(plan.columns(), &["k"]);
+let one = plan.query(&world, &[Text("a"), Text("door")])?;
+let batch = plan.query_many(&world, &[
+    vec![Text("a"), Text("door")],
+    vec![Text("a"), Text("window")],
+])?;
+assert_eq!(batch[0], one);
+assert!(batch[1].is_empty());
+```
+
+Inputs follow `plan.parameters()`. Other named variables become tuple
+columns in lexical name order. Use `_` for a column you want to ignore.
+The Rust plan is independent of the engine. Results borrow from the
+engine passed to the call. You can reuse a plan after edits, index
+backfill and checkpoint loads. Missing tables or values give no matches.
+A table with incompatible arity returns an error, even after a load.
+See [Python usage](python/README.md#prepared-queries) and
+[measurements](BENCHMARK.md#prepared-queries).
+
 ## Experimental parallel commits
 
 ```rust

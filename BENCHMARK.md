@@ -530,3 +530,32 @@ varied by operation. With skew, join time was essentially flat and full-row
 membership took 11% longer. Membership bypasses the pair index, so even
 the pack-only variation on this control illustrates timing noise. Test
 representative distributions before predicting application gains.
+
+## Prepared queries
+
+```sh
+python python/benchmarks/prepared.py --batch 1024 --repeats 12
+```
+
+The Python benchmark uses 16,384 Watch facts across 32 tenants with two
+tags per entity. The join also reads Policy and Enabled, including a fixed
+string literal. Each relation has a two-column index. A quarter of the
+inputs miss. Every hit returns two rows. The benchmark compares every
+result against the equivalent text query, preserving order and empty groups.
+
+These are microseconds per input, except for preparation which is
+microseconds per new handle. Each number is the median of five run
+medians after a warm-up on a shared Linux x86-64 host pinned to one CPU
+with CPython 3.12 and release wheel 0.1.2.dev11.
+
+| Query | Prepare once | Text per call | Prepared per call | Prepared batch per input |
+| --- | ---: | ---: | ---: | ---: |
+| Watch lookup | 1.060 | 2.969 | 1.570 | 1.539 |
+| Three-table join | 2.459 | 6.998 | 2.558 | 2.593 |
+
+Text queries were formatted and escaped before timing. All timings include
+Python result construction. Text queries return dictionaries and prepared
+queries return tuples, so this measures the end-to-end API difference.
+Reusing a prepared join was about 2.7× faster than issuing the text query
+in this workload. Batch and individual prepared times were similar.
+Preparation is an extra cost, so keep a handle for repeated use.

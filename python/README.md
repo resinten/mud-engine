@@ -145,6 +145,65 @@ Both methods borrow text from the input tuples and release the GIL while
 Rust runs the batch. To compare against individual calls run
 `python python/benchmarks/bulk.py`.
 
+## Optional Arrow batches
+
+Install with `pip install 'resinten-mud[arrow]'` to use PyArrow arrays. The
+regular wheel and tuple API work without PyArrow. Use columns for large
+batches with the same bound fields, especially if your next step also
+accepts Arrow data. Use tuples for different wildcard positions per row,
+multiple tables in one transaction, or small requests.
+
+```python
+import pyarrow as pa
+from resinten_mud import Engine, arrow
+
+engine = Engine()
+engine.create_index("Watch", [0, 1])
+delta = arrow.apply_columns(engine, "Watch", add=[
+    pa.array(["a", "a", "b"]),
+    pa.array([1, 1, 2]),
+    pa.array(["open", "take", "read"]),
+])
+groups = arrow.query_columns(engine, "Watch", [
+    pa.array(["a", "missing", "b"]), pa.array([1, 1, 2]), None,
+])
+assert groups.offsets.to_pylist() == [0, 2, 2, 3]
+assert groups.columns[0].to_pylist() == ["open", "take", "read"]
+i = 1
+start, end = groups.offsets[i].as_py(), groups.offsets[i + 1].as_py()
+assert len(groups.columns[0].slice(start, end - start)) == 0
+```
+
+- Each input column is an array of signed `int64`, `string` or
+  `large_string` values. Call `combine_chunks()` first for chunked data.
+  Null cells and implicit numeric conversions are rejected. Give empty
+  input arrays an explicit type. The adapter requires little-endian hardware.
+- `apply_columns(engine, table, add=..., remove=...)` commits one table
+  atomically and returns the usual subscribed delta. Each batch must have
+  equal column lengths. Remove and add counts may differ. As with
+  `apply_facts`, removals run first and additions win ties. Omit a batch to
+  skip it. An empty column list denotes one fact with zero fields.
+- `query_columns` uses the same indexes and ordering as `query_many`.
+  Each `None` projects one column for the entire batch, in table order.
+  All wildcards request one full scan. With all fields bound, there are
+  no output columns and each offset difference is 1 for a hit or 0 for
+  a miss. Zero bound rows return offsets `[0]`.
+- Each input row has a group, including duplicates and misses. Its rows
+  span `offsets[i]` through `offsets[i + 1]` (exclusive) in each flat
+  output column. Offsets are `int64`. Columns are `int64`, `large_string`,
+  or a dense union of both when a field mixes types. A column with no
+  results has Arrow's null type and length zero.
+- The adapter copies the selected input ranges into immutable bytes
+  before Rust releases the GIL. Keep the input stable during the call.
+  The engine owns committed facts. Result arrays retain their own
+  read-only buffers, so they survive later writes and engine deletion.
+  Both directions involve buffer copies. Columnar queries avoid building
+  a Python tuple for each match. Commit deltas still use Python objects,
+  so subscribe only to the views you consume.
+
+Run `python python/benchmarks/columnar.py --api arrow` and repeat with
+`--api tuples` to measure conversion, ingestion, lookup and peak memory.
+
 ## Prepared queries
 
 Use a prepared query for a repeated lookup or join with changing inputs.

@@ -15,6 +15,9 @@ classifiers = [
     "Topic :: Games/Entertainment :: Role-Playing",
 ]
 
+[project.optional-dependencies]
+arrow = ["pyarrow>=15"]
+
 [tool.maturin]
 manifest-path = "python/Cargo.toml"
 python-source = "python"

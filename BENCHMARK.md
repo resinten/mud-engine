@@ -559,3 +559,49 @@ queries return tuples, so this measures the end-to-end API difference.
 Reusing a prepared join was about 2.7× faster than issuing the text query
 in this workload. Batch and individual prepared times were similar.
 Preparation is an extra cost, so keep a handle for repeated use.
+
+## Columnar batches
+
+Install the wheel with its `arrow` extra and run each API in a fresh process.
+
+```sh
+python python/benchmarks/columnar.py --api tuples --rows 100000
+python python/benchmarks/columnar.py --api arrow --rows 100000
+```
+
+Both paths start from Python lists with 64 repeating text tenants, integer
+entity IDs and integer outputs. They commit one batch into an empty
+`Watch` table with a composite index on columns 0 and 1. Subscriptions are
+empty to isolate ingestion. Each of the 100,000 distinct lookup keys
+matches one row. The benchmark checks every output and group boundary
+after timing and sampling peak memory.
+
+Medians of five fresh processes per API, alternating the order of paired
+runs on a shared Linux x86-64 host pinned to one CPU. These runs used
+CPython 3.12 and release wheel 0.1.2.dev12. Only the Arrow path imports
+PyArrow (27.0.0). Array construction was warmed up before timing.
+
+| API | Build facts (ms) | Apply (ms) | Build patterns (ms) | Query (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Tuples | 26.41 | 1,100.43 | 16.15 | 440.85 |
+| Arrow | 21.69 | 1,058.95 | 25.47 | 233.75 |
+
+| API | Ingest rows/s | Lookup keys/s | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: |
+| Tuples | 88,347 | 217,630 | 114.59 |
+| Arrow | 85,088 | 408,535 | 129.20 |
+
+Build time measures conversion from lists to input tuples or arrays.
+API times include internal conversion, buffer copies and result construction
+in each API's native format. Throughput includes input construction and
+the corresponding API call, computed per process before taking medians.
+Each column has its own median. RSS includes imports, original lists,
+both input batches, engine and results. It is available on Linux and macOS.
+
+Grouped Arrow lookups delivered 1.88× the median throughput here, at a
+cost of about 15 MiB more peak process memory. Ingestion rates overlapped
+(84–114k rows/s for tuples and 78–96k for Arrow). This test gives no
+clear reason to switch for ingestion alone. Applications that already
+have arrays can skip input construction. Applications that immediately
+convert output to Python objects will pay an additional cost. Measure your
+own hit rate, fan-out, data types and subscriptions before switching.

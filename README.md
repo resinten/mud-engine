@@ -304,6 +304,11 @@ Checkpoints are explicit. There is no automatic saving. The optional local debug
 group per pattern and projects every unbound column in column order.
 Both use committed rows, including derived views. See the [Python examples](python/README.md#bulk-lookups).
 
+For one table at a time, Rust also accepts typed columns with
+`apply_columns` and returns grouped offsets and borrowed columns with
+`query_columns`. Python offers [optional PyArrow batches](python/README.md#optional-arrow-batches)
+for the same operations. See the [columnar benchmark](BENCHMARK.md#columnar-batches).
+
 ```rust
 use mud::ScalarRef::Text;
 

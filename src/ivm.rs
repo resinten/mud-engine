@@ -170,64 +170,60 @@ impl Table {
         Some(best)
     }
 
-    pub(super) fn project_many<'a>(
+    // Tuple and column batches use the same index selection, filtering and
+    // canonical ordering. The temporary projection is reused across rows.
+    pub(super) fn visit_matches<'v>(
         &self,
-        dict: &'a Dictionary,
-        patterns: &[Vec<Option<ScalarRef<'_>>>],
-    ) -> Vec<Vec<Vec<&'a Scalar>>> {
+        dict: &Dictionary,
+        count: usize,
+        field: impl Fn(usize, usize) -> Option<ScalarRef<'v>>,
+        mut emit: impl FnMut(usize, &[usize], &[&Row]),
+    ) {
         let mut key = Row::from_elem(0, self.arity);
         let mut outputs = Vec::with_capacity(self.arity);
         let mut matches = Vec::new();
-        patterns
-            .iter()
-            .map(|pattern| {
-                outputs.clear();
-                for (c, field) in pattern.iter().enumerate() {
-                    if let Some(field) = field {
-                        let Some(id) = dict.lookup(field) else {
-                            return vec![];
-                        };
-                        key[c] = id;
-                    } else {
-                        outputs.push(c);
-                    }
-                }
-                if outputs.is_empty() {
-                    return if self.rows.contains(&key) {
-                        vec![vec![]]
-                    } else {
-                        vec![]
+        'pattern: for i in 0..count {
+            outputs.clear();
+            for (c, slot) in key.iter_mut().enumerate() {
+                if let Some(value) = field(i, c) {
+                    let Some(id) = dict.lookup(&value) else {
+                        continue 'pattern;
                     };
+                    *slot = id;
+                } else {
+                    outputs.push(c);
                 }
-                let bound = |c: usize| pattern[c].as_ref().map(|_| key[c]);
-                let Some(bucket) = self.bucket(bound) else {
-                    return vec![];
-                };
-                matches.clear();
-                for row in bucket {
-                    if row
-                        .iter()
-                        .enumerate()
-                        .all(|(c, &v)| bound(c).is_none_or(|id| id == v))
-                    {
-                        matches.push(row);
-                    }
+            }
+            if outputs.is_empty() {
+                if self.rows.contains(&key) {
+                    emit(i, &[], &[&key]);
                 }
-                // Match query()'s canonical ordering without sorting allocated strings.
-                matches.sort_unstable_by(|a, b| {
-                    for &c in &outputs {
-                        if a[c] != b[c] {
-                            return dict.literal(a[c]).cmp(dict.literal(b[c]));
-                        }
-                    }
-                    std::cmp::Ordering::Equal
-                });
-                matches
+                continue;
+            }
+            let bound = |c: usize| field(i, c).is_some().then_some(key[c]);
+            let Some(bucket) = self.bucket(bound) else {
+                continue;
+            };
+            matches.clear();
+            for row in bucket {
+                if row
                     .iter()
-                    .map(|row| outputs.iter().map(|&c| dict.scalar(row[c])).collect())
-                    .collect()
-            })
-            .collect()
+                    .enumerate()
+                    .all(|(c, &v)| bound(c).is_none_or(|id| id == v))
+                {
+                    matches.push(row.as_ref());
+                }
+            }
+            matches.sort_unstable_by(|a, b| {
+                for &c in &outputs {
+                    if a[c] != b[c] {
+                        return dict.literal(a[c]).cmp(dict.literal(b[c]));
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+            emit(i, &outputs, &matches);
+        }
     }
 }
 

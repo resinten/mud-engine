@@ -1,0 +1,61 @@
+name: Build optional MUD cluster
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['distributed/**', '.github/workflows/distributed.yml', 'src/**', 'Cargo.*']
+  pull_request:
+    paths: ['distributed/**', '.github/workflows/distributed.yml', 'src/**', 'Cargo.*']
+
+permissions:
+  contents: read
+
+jobs:
+  cluster:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+            exe: mud-cluster
+          - os: windows-latest
+            platform: windows-x86_64
+            exe: mud-cluster.exe
+          - os: macos-15
+            platform: macos-arm64
+            exe: mud-cluster
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo build --locked --release --bin mud
+      - run: cargo build --locked --release --manifest-path distributed/Cargo.toml
+      - run: cargo test --locked --release --workspace --manifest-path distributed/Cargo.toml
+      - name: Verify default launch and core isolation
+        run: python distributed/smoke.py
+      - name: Replay the example stream
+        if: runner.os == 'Linux'
+        run: python distributed/examples/stream.py
+      - name: Package the optional executable separately
+        run: |
+          mkdir package
+          cp distributed/target/release/${{ matrix.exe }} distributed/{demo.mud,README.md} package/
+          cd package
+          ./${{ matrix.exe }} < demo.mud > ../demo.jsonl
+          grep -q '"name":"tom"' ../demo.jsonl
+          if grep -q '"error"' ../demo.jsonl; then exit 1; fi
+          tar -czf ../mud-cluster-${{ matrix.platform }}.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mud-cluster-${{ matrix.platform }}
+          path: mud-cluster-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error

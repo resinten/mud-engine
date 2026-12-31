@@ -1,0 +1,21 @@
+[package]
+name = "mud-cluster-coordinator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+mud-cluster-protocol.workspace = true
+mud-cluster-worker = { path = "../worker" }
+serde.workspace = true
+tempfile.workspace = true
+crc32fast = "1"
+
+[[bin]]
+name = "mud-cluster"
+path = "src/main.rs"
+
+[dev-dependencies]
+mud = { path = "../..", default-features = false }

@@ -1,4 +1,4 @@
-//! One ordered, exclusive session per shard. No shared server or listener.
+//! One ordered, exclusive session per worker. No shared server or listener.
 use mud_cluster_protocol::{receive, send, transfer, Reply, Request, VERSION};
 use std::fs::File;
 use std::io::{self, BufReader};
@@ -48,23 +48,23 @@ impl Peer {
             output: BufReader::new(child.stdout.take().unwrap()),
             child,
         };
-        peer.send(&Request::Hello(VERSION))?;
+        send(&mut peer.input, &Request::Hello(VERSION))?;
         if peer.receive()?.map_err(io::Error::other)? != VERSION {
             return Err(io::Error::other("incompatible worker version"));
         }
         Ok(peer)
     }
 
-    pub fn send(&mut self, req: &Request) -> io::Result<()> {
-        send(&mut self.input, req)
+    fn send(&mut self, id: usize, req: &Request) -> io::Result<()> {
+        send(&mut self.input, &(id, req))
     }
 
-    pub fn receive(&mut self) -> io::Result<Reply> {
+    fn receive(&mut self) -> io::Result<Reply> {
         receive(&mut self.output)?.ok_or_else(|| io::Error::other("worker disconnected"))
     }
 
-    pub fn export(&mut self, file: &mut File) -> io::Result<()> {
-        self.send(&Request::Export)?;
+    fn export(&mut self, id: usize, file: &mut File) -> io::Result<()> {
+        self.send(id, &Request::Export)?;
         let len = self
             .receive()?
             .map_err(io::Error::other)?
@@ -73,9 +73,9 @@ impl Peer {
         transfer(&mut self.output, file, len)
     }
 
-    pub fn import(&mut self, file: &mut File) -> io::Result<()> {
+    fn import(&mut self, id: usize, file: &mut File) -> io::Result<()> {
         let len = file.metadata()?.len();
-        self.send(&Request::Import(len))?;
+        self.send(id, &Request::Import(len))?;
         transfer(file, &mut self.input, len)?;
         self.receive()?.map_err(io::Error::other)?;
         Ok(())
@@ -86,5 +86,106 @@ impl Drop for Peer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Logical partition IDs determine routing and snapshot keys. The physical
+/// worker for each ID can change without renumbering any partition.
+pub struct Fleet {
+    workers: Vec<Peer>,
+    owners: Vec<usize>,
+}
+
+impl Fleet {
+    pub fn new(workers: Vec<Peer>, owners: Vec<usize>) -> io::Result<Self> {
+        let mut fleet = Self { workers, owners };
+        fleet.validate(&fleet.owners).map_err(io::Error::other)?;
+        for reply in fleet.round(&Request::Create)? {
+            reply.map_err(io::Error::other)?;
+        }
+        Ok(fleet)
+    }
+
+    pub fn len(&self) -> usize {
+        self.owners.len()
+    }
+    pub fn count(&self) -> usize {
+        self.workers.len()
+    }
+    pub fn owners(&self) -> &[usize] {
+        &self.owners
+    }
+
+    pub fn validate(&self, plan: &[usize]) -> Result<(), String> {
+        if plan.len() != self.len() || plan.iter().any(|&w| w >= self.count()) {
+            return Err(format!(
+                "expected {} worker IDs in 0..{}",
+                self.len(),
+                self.count()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn one(&mut self, id: usize, req: &Request) -> io::Result<Reply> {
+        let worker = &mut self.workers[self.owners[id]];
+        worker.send(id, req)?;
+        worker.receive()
+    }
+
+    pub fn round(&mut self, req: &Request) -> io::Result<Vec<Reply>> {
+        self.batch((0..self.len()).map(|id| (id, req)))
+    }
+
+    // Keep at most one outstanding request per pipe so a large reply cannot
+    // block a worker while the coordinator is sending the next request.
+    // Drain every reply, even on rejection, and return them in input order.
+    pub fn batch<'a>(
+        &mut self,
+        requests: impl Iterator<Item = (usize, &'a Request)>,
+    ) -> io::Result<Vec<Reply>> {
+        let mut queues = vec![std::collections::VecDeque::new(); self.count()];
+        let mut replies = Vec::new();
+        for (id, req) in requests {
+            queues[self.owners[id]].push_back((replies.len(), id, req));
+            replies.push(None);
+        }
+        while queues.iter().any(|q| !q.is_empty()) {
+            for (worker, q) in self.workers.iter_mut().zip(&queues) {
+                if let Some(&(_, id, req)) = q.front() {
+                    worker.send(id, req)?;
+                }
+            }
+            for (worker, q) in self.workers.iter_mut().zip(&mut queues) {
+                if let Some((pos, _, _)) = q.pop_front() {
+                    replies[pos] = Some(worker.receive()?);
+                }
+            }
+        }
+        Ok(replies.into_iter().map(Option::unwrap).collect())
+    }
+
+    pub fn export(&mut self, id: usize, file: &mut File) -> io::Result<()> {
+        self.workers[self.owners[id]].export(id, file)
+    }
+
+    pub fn import(&mut self, id: usize, file: &mut File) -> io::Result<()> {
+        self.workers[self.owners[id]].import(id, file)
+    }
+
+    // Caller has verified a durable checkpoint at the live epoch. Release
+    // outgoing worlds first, including for swaps between two nearly full VMs.
+    pub fn reassign(&mut self, plan: Vec<usize>) -> io::Result<Vec<usize>> {
+        let moved: Vec<_> = (0..self.len())
+            .filter(|&id| plan[id] != self.owners[id])
+            .collect();
+        for reply in self.batch(moved.iter().map(|&id| (id, &Request::Release)))? {
+            reply.map_err(io::Error::other)?;
+        }
+        self.owners = plan;
+        for reply in self.batch(moved.iter().map(|&id| (id, &Request::Create)))? {
+            reply.map_err(io::Error::other)?;
+        }
+        Ok(moved)
     }
 }

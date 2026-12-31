@@ -3,13 +3,15 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, BufRead, Read, Write};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MAX_INPUT: usize = 8 * 1024 * 1024;
 const MAX_FRAME: u64 = 64 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Hello(u32),
+    Create,
+    Release,
     Stage(Vec<String>),
     Commit,
     Abort,

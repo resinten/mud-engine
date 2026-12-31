@@ -103,7 +103,7 @@ def run():
             assert bad.wait(timeout=5) != 0
         with terminal(info) as client:
             assert request(client, "?A(t)")["rows"] == [{"t": 0}, {"t": 1}]
-            for cmd in ["-A(0)", "begin", "checkpoint", "halt", "restore", "resume", "subscribe []", batch]:
+            for cmd in ["-A(0)", "begin", "checkpoint", "halt", "restore", "rebalance", "resume", "subscribe []", batch]:
                 assert "read-only" in request(client, cmd)["error"]
             with connect(info) as extra:
                 assert extra.wait(timeout=5) != 0
@@ -137,6 +137,7 @@ def run():
                 assert request(fresh, "begin")["ok"]
                 assert request(fresh, "Player(0,4)")["ok"]
                 assert request(host, "halt")["halted"]
+                assert request(host, "rebalance [1,0]")["moved"] == [0, 1]
                 assert not request(host, "resume")["halted"]
                 assert "invalidated" in request(fresh, "commit")["error"]
                 assert request(host, "-Player(0,1)")["epoch"] == 5

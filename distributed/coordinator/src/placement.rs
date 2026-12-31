@@ -12,11 +12,11 @@ enum Key {
 
 // Canonical JSON preserves the distinction between integer 1 and text "1".
 // This routing function is part of the on-disk and worker protocol version.
-fn owner(value: &str, workers: usize) -> usize {
+pub fn owner(value: &str, partitions: usize) -> usize {
     let hash = value.bytes().fold(0xcbf29ce484222325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     });
-    (hash % workers as u64) as usize
+    (hash % partitions as u64) as usize
 }
 
 struct Cursor<'a>(&'a str);
@@ -101,7 +101,7 @@ pub fn route(
     body: &str,
     query: bool,
     schema: &mut Schema,
-    workers: usize,
+    partitions: usize,
 ) -> Result<Option<usize>, String> {
     let mut p = Cursor(body);
     let first = p.atom(schema)?;
@@ -124,7 +124,7 @@ pub fn route(
     }
     match first {
         _ if rule => Ok(None), // replicate definitions, even literal-key rules
-        Key::Literal(value) => Ok(Some(owner(&value, workers))),
+        Key::Literal(value) => Ok(Some(owner(&value, partitions))),
         Key::Variable(_) if query => Ok(None),
         _ => Err("facts require a quoted string or integer partition key".into()),
     }
@@ -147,4 +147,40 @@ fn version_one_shard_assignments_are_stable() {
             Some(shard)
         );
     }
+}
+
+// Largest partitions first. Tie-break by number of partitions for empty
+// worlds and prefer the current home on a tie. Keep the old layout if the
+// proposed moves do not improve the maximum estimated load.
+pub fn balance(rows: &[u64], workers: usize, current: &[usize]) -> Vec<usize> {
+    let mut ids: Vec<_> = (0..rows.len()).collect();
+    ids.sort_by_key(|&i| std::cmp::Reverse(rows[i]));
+    let mut loads = vec![(0u64, 0usize); workers];
+    let mut owners = vec![0; rows.len()];
+    let mut before = vec![0u64; workers];
+    for id in ids {
+        before[current[id]] += rows[id];
+        let (worker, load) = loads
+            .iter_mut()
+            .enumerate()
+            .min_by_key(|(worker, load)| (**load, *worker != current[id]))
+            .unwrap();
+        load.0 += rows[id];
+        load.1 += 1;
+        owners[id] = worker;
+    }
+    if loads.iter().map(|load| load.0).max() < before.into_iter().max() {
+        owners
+    } else {
+        current.to_vec()
+    }
+}
+
+#[test]
+fn balance_moves_only_to_reduce_the_peak_and_stabilizes() {
+    let rows = [100, 9, 80, 11];
+    let plan = balance(&rows, 2, &[0, 1, 0, 1]);
+    assert_eq!(plan, [0, 1, 1, 1]);
+    assert_eq!(balance(&rows, 2, &plan), plan);
+    assert_eq!(balance(&[1, 1, 1, 1], 2, &[0, 0, 1, 1]), [0, 0, 1, 1]);
 }

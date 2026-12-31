@@ -7,7 +7,7 @@ mod store;
 
 use cluster::{Cluster, Error, Session};
 use mud_cluster_protocol::MAX_INPUT;
-use peer::Peer;
+use peer::{Fleet, Peer};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
@@ -15,12 +15,15 @@ use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::time::Duration;
 use store::{Durability, Store};
 
-const HELP: &str = "Usage: mud-cluster [--workers N | --ssh HOST ...] [--state DIR|s3://BUCKET/PREFIX] [--state-adapter PROGRAM]
+const HELP: &str = "Usage: mud-cluster [--workers N | --ssh HOST ...] [--partitions N] [--placement JSON]
+       [--state DIR|s3://BUCKET/PREFIX] [--state-adapter PROGRAM]
        [--durability journal|checkpoint] [--checkpoint-every N] [--checkpoint-interval SECONDS]
        mud-cluster worker   (private stdin/stdout worker protocol)
 
 Starts two local workers by default. No configuration, listener or persistent
-state is required. Repeat --ssh HOST once per remote shard. New local
+state is required. Repeat --ssh HOST once per remote worker.
+--partitions sets the number of independently movable shards (default one
+per worker). --placement takes a JSON array of zero-based worker IDs. New local
 directories journal each commit. New adapter locations save at checkpoints
 only (default 300 seconds after the first unsaved batch). Either frequency
 flag overrides that default. Zero disables that trigger. S3 uses mud-state-s3.
@@ -31,7 +34,7 @@ Use the same first argument in every predicate of a rule or join.
   ?CanPlay(name)
   status
 Other commands: begin, commit, rollback, tables, rules, subscribe [\"CanPlay\"],
-subscribe *, checkpoint, halt, restore [expected-epoch], resume. One JSON response per input line.";
+subscribe *, checkpoint, halt, restore [expected-epoch], rebalance [JSON], resume. One JSON response per input line.";
 
 fn run() -> io::Result<()> {
     let mut args = std::env::args().skip(1).peekable();
@@ -39,6 +42,8 @@ fn run() -> io::Result<()> {
         return mud_cluster_worker::run(io::stdin().lock(), io::stdout().lock());
     }
     let mut count = None;
+    let mut partitions = None;
+    let mut plan: Option<Vec<usize>> = None;
     let mut hosts = Vec::new();
     let mut path = None;
     let mut adapter = None;
@@ -66,6 +71,19 @@ fn run() -> io::Result<()> {
                     args.next()
                         .and_then(|s| s.parse::<usize>().ok())
                         .ok_or_else(|| io::Error::other(HELP))?,
+                );
+            }
+            "--partitions" if partitions.is_none() => {
+                partitions = Some(
+                    args.next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .ok_or_else(|| io::Error::other("expected --partitions N"))?,
+                );
+            }
+            "--placement" if plan.is_none() => {
+                plan = Some(
+                    serde_json::from_str(&args.next().ok_or_else(|| io::Error::other(HELP))?)
+                        .map_err(|_| io::Error::other("expected --placement [worker-id,...]"))?,
                 );
             }
             "--ssh" if count.is_none() => {
@@ -115,6 +133,18 @@ fn run() -> io::Result<()> {
     if !(1..=256).contains(&n) {
         return Err(io::Error::other("expected 1 to 256 workers"));
     }
+    let p = partitions.unwrap_or(n);
+    if !(n..=256).contains(&p) {
+        return Err(io::Error::other(
+            "expected worker count <= partitions <= 256",
+        ));
+    }
+    let owners = plan.unwrap_or_else(|| (0..p).map(|id| id % n).collect());
+    if owners.len() != p || owners.iter().any(|&worker| worker >= n) {
+        return Err(io::Error::other(format!(
+            "expected {p} worker IDs in 0..{n}"
+        )));
+    }
     if path.is_none()
         && (adapter.is_some() || every.is_some() || interval.is_some() || durability.is_some())
     {
@@ -123,7 +153,15 @@ fn run() -> io::Result<()> {
         ));
     }
     let store = path
-        .map(|path| Store::open(path, n, adapter.as_ref().map(|a| a.as_os_str()), durability))
+        .map(|path| {
+            Store::open(
+                path,
+                p,
+                partitions.is_some(),
+                adapter.as_ref().map(|a| a.as_os_str()),
+                durability,
+            )
+        })
         .transpose()?;
     let default_timer = every.is_none()
         && store
@@ -137,6 +175,7 @@ fn run() -> io::Result<()> {
     let peers = (0..n)
         .map(|i| Peer::spawn(hosts.get(i).map(String::as_str)))
         .collect::<io::Result<Vec<_>>>()?;
+    let peers = Fleet::new(peers, owners)?;
     let mut cluster =
         Cluster::start(peers, store, every.unwrap_or(0), interval).map_err(|e| match e {
             Error::Fatal(e) => e,

@@ -11,6 +11,10 @@ The coordinator manages transactions, checksums, checkpoint epochs and replay. T
 
 A location identifies one world. Switching to an empty location starts a fresh world. There is no automatic migration between locations.
 
+## Partition placement
+
+The legacy `workers` field in `CURRENT` counts logical partitions. Snapshot object names include the partition ID. Physical hosts are chosen at launch. See [distributing state across VMs](README.md#distribute-state-across-vms) for scaling a worker pool, splitting older snapshots and moving partitions while halted. Changing placement or splitting on read has no S3 write cost. A subsequent checkpoint at a newer epoch publishes the expanded partition count. New snapshots also record each partition’s internal payload CRC to detect accidental substitution of another valid snapshot.
+
 ## Durability and scheduling
 
 New adapter locations use `--durability checkpoint`. Every ordinary commit updates the live cluster without writing to storage. Automatic snapshots default to 300 seconds after the first unsaved commit. Use `--checkpoint-every 500` for a batch count, `--checkpoint-interval 60` for a timer or both to use the first trigger reached. Either flag replaces the default schedule. Set `--checkpoint-interval 0` alone for manual-only snapshots. Closing stdin does not flush pending changes.
@@ -46,7 +50,7 @@ checkpoint
 status
 ```
 
-The live epoch is 2. The checkpoint and durable epochs are 1. Close stdin before the next automatic checkpoint, then restart with the same URI and worker count. `?Player(zone,name)` returns both Tom and Eve. Replay epoch 2 to remove Tom again. Send `checkpoint` to save the removal immediately. In journal mode both commits are already durable and restart replays the removal automatically.
+The live epoch is 2. The checkpoint and durable epochs are 1. Close stdin before the next automatic checkpoint, then restart with the same URI and partition count. `?Player(zone,name)` returns both Tom and Eve. Replay epoch 2 to remove Tom again. Send `checkpoint` to save the removal immediately. In journal mode both commits are already durable and restart replays the removal automatically.
 
 ## Permissions and failure handling
 
@@ -63,9 +67,9 @@ In checkpoint mode, startup reads the manifest or checks for an empty prefix. Th
 
 In journal mode every batch additionally waits for its journal upload and a conditional manifest PUT. These two serial requests can dominate latency for small batches. Batch changes and use subscriptions to limit journaled results.
 
-`checkpoint` pauses new commands, streams each worker through a private temporary file and uploads its snapshot. Only after all uploads succeed does the coordinator replace `CURRENT`. The SDK uses multipart uploads for large files. Reserve temporary disk for the largest shard or journal entry. Monitor the cost of storage, requests and replay, particularly across regions.
+`checkpoint` pauses new commands, streams each partition through a private temporary file and uploads its snapshot. Only after all uploads succeed does the coordinator replace `CURRENT`. The SDK uses multipart uploads for large files. Reserve temporary disk for the largest shard or journal entry. Monitor the cost of storage, requests and replay, particularly across regions.
 
-If publication fails or the connection breaks, restart from the same URI, check the recovered epoch and replay missing batches from that point. An error after a successful PUT can leave the outcome unknown until recovery. A missing manifest in a nonempty prefix, missing objects, bad checksums or an incompatible worker count stop startup.
+If publication fails or the connection breaks, restart from the same URI, check the recovered epoch and replay missing batches from that point. An error after a successful PUT can leave the outcome unknown until recovery. A missing manifest in a nonempty prefix, missing objects, bad checksums or an incompatible partition count stop startup.
 
 Checkpoint cleanup removes superseded objects in batches and retains the latest journal entry for retries. Cleanup errors are warnings after publication. Failed attempts can leave unreferenced objects. Consider a lifecycle rule to abort incomplete multipart uploads. Avoid age-based expiry of current objects, including data under older writer IDs. A recent manifest can still reference them. Versioned buckets may retain older versions and delete markers. Back up or inspect the whole prefix while stopped.
 

@@ -184,6 +184,22 @@ def test_checkpoint_only(deny, writes):
     assert not writes
     print("No S3 writes on startup, normal commits, restore or exit between checkpoints")
 
+    # The existing two-partition world can expand without an intermediate
+    # publication. Move a subset, retry on another layout, then save the split.
+    layout = ("--workers", "3", "--partitions", "8")
+    initial, _, moved, check, rows2 = run(
+        ["status", "halt", "rebalance [0,0,1,1,2,2,0,0]", "status", "?B(t)"],
+        *layout, uri=uri)
+    assert initial["placement"] == [0, 1, 2, 0, 1, 2, 0, 1]
+    assert moved["moved"] == [1, 2, 3, 4, 7] and check["epoch"] == 4
+    assert rows2 == rows and not writes
+    assert run(["A(7)", "checkpoint"], *layout, uri=uri)[1]["checkpoint"] == 5
+    writes.clear()
+    status, expanded = run(["status", "?B(t)"], "--workers", "4", "--partitions", "8", uri=uri)
+    assert len(status["worker_rows"]) == 4 and sum(status["worker_rows"]) == 8
+    assert expanded["rows"] == rows["rows"] + [{"t": 7}] and not writes
+    print("Expanded and moved S3 partitions without writing between checkpoints")
+
     fresh = f"s3://{BUCKET}/interrupted"
     deny.add("snapshot-1-1.mud")
     run(["A(0)"], "--checkpoint-every", "1", uri=fresh, fail=True)

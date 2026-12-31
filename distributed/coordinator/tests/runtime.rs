@@ -458,3 +458,134 @@ fn failed_live_restore_never_serves_partial_state_or_truncates_the_journal() {
     assert_eq!(c.call("?A(t)")["rows"], json!([{"t":1}]));
     assert_eq!(c.call("status")["durable_epoch"], 2);
 }
+
+#[test]
+fn expand_and_move_partitions_with_a_journal_tail_and_recursive_supports() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Some(dir.path());
+    let mut c = Client::start(state, 2);
+    let seed = json!({"epoch":1,"changes":[
+        "Reach(t,x,y) :- Edge(t,x,y)",
+        "Reach(t,x,z) :- Reach(t,x,y), Edge(t,y,z)",
+        "Edge(0,1,2)", "Edge(0,2,3)", "Reach(0,1,3)",
+        r#"Edge("0",1,2)"#, r#"Edge("猫",3,4)"#, "Edge(-42,5,6)"
+    ]})
+    .to_string();
+    let first = c.call(&seed);
+    assert_eq!(first["epoch"], 1);
+    let snapshot = c.call("?Reach(t,x,y)");
+    assert_eq!(c.call("checkpoint")["checkpoint"], 1);
+    let suffix = r#"{"epoch":2,"changes":["-Reach(0,1,3)","Edge(1,9,8)"]}"#;
+    let delta = c.call(suffix);
+    let latest = c.call("?Reach(t,x,y)");
+    c.stop();
+    let mut c = Client::with_options(state, 3, &["--partitions", "8"]);
+    assert_eq!(c.call(suffix), delta);
+    assert_eq!(c.call("?Reach(t,x,y)"), latest);
+    assert_eq!(c.call("?Reach(0,1,3)")["rows"], json!([{}]));
+    assert!(c.call("rebalance")["error"].is_string());
+    c.call(r#"subscribe ["Reach"]"#);
+    c.call("halt");
+    assert!(c.call("rebalance")["error"].is_string());
+    assert_eq!(c.call("restore 1")["restored"], 1);
+    assert_eq!(c.call("?Reach(t,x,y)"), snapshot);
+    for bad in [
+        "rebalance [0]",
+        "rebalance [1,1,1,1,2,2,2,3]",
+        "rebalance nope",
+    ] {
+        assert!(c.call(bad)["error"].is_string());
+    }
+    let moved = c.call("rebalance [0,0,0,0,0,0,0,0]");
+    assert_eq!(moved["moved"], json!([1, 2, 4, 5, 7]));
+    assert_eq!(c.call("status")["worker_rows"], json!([11, 0, 0]));
+    assert_eq!(c.call("?Reach(t,x,y)"), snapshot);
+    assert_eq!(c.call("rebalance")["halted"], true);
+    assert_eq!(c.call("rebalance")["moved"], json!([]));
+    assert_eq!(c.call("?Reach(t,x,y)"), snapshot);
+    assert!(c.call("Edge(5,6,7)")["error"].is_string());
+    c.call("resume");
+    assert_eq!(c.call(&seed), first);
+    assert_eq!(c.call("-Reach(0,1,3)")["removed"], json!([]));
+    assert_eq!(
+        c.call("-Edge(0,2,3)")["removed"],
+        json!([
+            {"table":"Reach","row":[0,1,3]}, {"table":"Reach","row":[0,2,3]}
+        ])
+    );
+    assert_eq!(c.call("checkpoint")["checkpoint"], 3);
+    let expected = c.call("?Reach(t,x,y)");
+    c.stop();
+    rejects_start(dir.path(), 2);
+    let mut c = Client::with_options(state, 1, &["--partitions", "8"]);
+    assert_eq!(c.call("?Reach(t,x,y)"), expected);
+    assert_eq!(c.call(r#"?Reach("0",1,2)"#)["rows"], json!([{}]));
+    assert_eq!(c.call("?Reach(-42,5,6)")["rows"], json!([{}]));
+    assert_eq!(c.call(r#"?Reach("\u732b",3,4)"#)["rows"], json!([{}]));
+    assert_eq!(c.call("status")["worker_rows"], json!([8]));
+    c.stop();
+}
+
+#[test]
+fn multiple_partitions_per_pipe_abort_all_stages_and_move_only_requested_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::with_options(
+        Some(dir.path()),
+        2,
+        &["--partitions", "4", "--placement", "[0,0,0,0]"],
+    );
+    let failed = c.call(r#"{"epoch":1,"changes":["A(1)","A(2)","Bad(3,x)","A(4)"]}"#);
+    assert!(failed["error"].is_string());
+    assert_eq!(c.call("tables")["tables"], json!([]));
+    let change = r#"{"epoch":1,"changes":["A(1)","A(2)","A(3)","A(4)"]}"#;
+    let delta = c.call(change);
+    assert_eq!(delta["epoch"], 1);
+    c.call("checkpoint");
+    c.call("halt");
+    let head = fs::read(dir.path().join("CURRENT")).unwrap();
+    assert_eq!(c.call("rebalance [0,0,1,1]")["moved"], json!([2, 3]));
+    assert_eq!(c.call("status")["worker_rows"], json!([2, 2]));
+    assert_eq!(c.call("rebalance [1,1,0,0]")["moved"], json!([0, 1, 2, 3]));
+    assert_eq!(fs::read(dir.path().join("CURRENT")).unwrap(), head);
+    c.call("resume");
+    assert_eq!(c.call(change), delta);
+    for key in 1..=4 {
+        assert_eq!(c.call(&format!("?A({key})"))["rows"], json!([{}]));
+    }
+    assert_eq!(c.call("A(1)")["added"], json!([]));
+}
+
+#[test]
+fn invalid_layout_or_failed_move_cannot_publish_partial_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Some(dir.path());
+    let mut c = Client::start(state, 2);
+    c.call("A(1)");
+    c.call("checkpoint");
+    c.call("halt");
+    let path = dir.path().join("snapshot-1-1.mud");
+    let original = fs::read(&path).unwrap();
+    // Simulate a backend returning another perfectly valid partition file.
+    fs::copy(dir.path().join("snapshot-1-0.mud"), &path).unwrap();
+    c.write("rebalance [1,0]");
+    assert!(!c.child.wait().unwrap().success());
+    assert_eq!(c.output.read_line(&mut String::new()).unwrap(), 0);
+    fs::write(path, original).unwrap();
+    for args in [
+        vec!["--partitions", "3"],
+        vec!["--partitions", "1"],
+        vec!["--partitions", "257"],
+        vec!["--placement", "[1,2]"],
+        vec!["--placement", "[1]"],
+    ] {
+        let result = binary()
+            .arg("--state")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+    }
+    let mut c = Client::with_options(state, 2, &["--placement", "[1,0]"]);
+    assert_eq!(c.call("?A(1)")["rows"], json!([{}]));
+}

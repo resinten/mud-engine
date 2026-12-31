@@ -48,6 +48,13 @@ world.ApplyFacts(add: new[] { new Fact("Player", "tom") });
 bool present = world.Contains("Player", "tom");
 ```
 
+## Lua and LÖVE (preview)
+
+The [Lua binding](lua/README.md) provides native modules for Lua 5.4
+and LuaJIT 2.1. Both support typed batches, subscriptions, indexed
+queries and checkpoints. Run `bash lua/build.sh` on Linux, then
+`love target/lua/luajit` to try the [chest and key example](examples/love).
+
 ## Play the Godot example
 
 [Last Light](examples/last_light) is a short point-and-click game. Hover

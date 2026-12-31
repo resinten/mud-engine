@@ -1,0 +1,15 @@
+[package]
+name = "mud-java"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "mud_java"
+crate-type = ["cdylib"]
+
+[dependencies]
+mud = { path = "..", default-features = false }
+jni = "0.21.1"
+cesu8 = "1.1"
+serde_json = "1"

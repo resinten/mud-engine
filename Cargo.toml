@@ -21,7 +21,7 @@ unicode-width = { version = "0.2", optional = true }
 
 [workspace]
 members = ["extension"]
-exclude = ["python"]
+exclude = ["python", "java"]
 resolver = "2"
 
 [[bench]]

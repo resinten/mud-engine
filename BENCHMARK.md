@@ -721,3 +721,145 @@ Recording was slower than leaving profiling off in 9 of 12 and 12 of
 12 runs respectively. Each support mutation reads the clock twice while
 recording, and each rule evaluation updates statistics. Enable diagnostics
 for short intervals and turn them off when comparing production throughput.
+
+## Java and Python
+
+The first comparison measures the initial Java prototype at `0aa8b8c`.
+See [reusable buffers and membership](#reusable-buffers-and-membership)
+for the updated Java binding measured alongside that prototype.
+
+Use the [Java binding instructions](java/README.md#build-and-run) and
+install the Python wheel from the same revision. On Linux, pick an
+available CPU. The driver checks a Python → Java → Python checkpoint
+exchange first. Both runtimes exercise the same Rust engine, scalar types,
+rules, composite indexes, subscriptions and single engine thread.
+
+```sh
+bash java/build.sh test
+python -m pip install .
+taskset -c 1 python java/benchmarks/compare.py --runs 12
+```
+
+The [driver](java/benchmarks/compare.py) alternates which runtime goes
+first in each pair. The [Java worker](java/benchmarks/Benchmark.java)
+uses a 32–512 MiB heap, one active CPU and Serial GC. These measurements
+use a shared Linux x86-64 AMD EPYC host, Rust 1.100.1 release builds,
+Temurin 17.0.21.1 and CPython 3.12.14.
+
+- Each fresh process runs the entire workload twice, with a new engine
+  each time. First ingest includes the first large call after setup.
+  Warmed ingest uses the second world. Both exclude runtime startup,
+  rule installation and constructing input lists.
+- Each ingest commits 102,400 facts for 16 tenants with four Watch facts
+  per entity, producing 16,384 Out rows through two joins.
+- Each read sample checks 2,048 alternating hits and misses. A projection
+  and a prepared two-table join each return 4,096 values in 2,048 groups.
+  Individual membership uses a host-language loop. The other reads make
+  one binding call per batch.
+- Updates time removing and restoring 1,024 Owner facts. Empty subscriptions
+  suppress all deltas. Subscribing to Out returns 1,024 rows per commit.
+- Timings include conversion, native work and materializing results.
+  Validation runs outside the timer. In the second world, each repeated
+  operation has six warm-ups and 11 timed samples. Peak RSS covers both
+  worlds, the entire runtime, input and result objects, and native memory.
+
+The table gives medians across 12 process pairs (two runs of six pairs)
+using each process's median for repeated operations. Units are elapsed
+milliseconds unless marked. Lower is better. The final column counts
+pairs with a lower Java measurement.
+
+| Operation | Python | Java | Java vs Python | Java lower |
+| --- | ---: | ---: | ---: | ---: |
+| First ingest | 1,078.028 | 1,174.778 | +9.0% | 3/12 |
+| Warmed ingest | 923.532 | 1,072.344 | +16.1% | 3/12 |
+| Individual membership | 0.793 | 2.899 | +265.4% | 0/12 |
+| Bulk membership | 0.461 | 0.810 | +75.5% | 0/12 |
+| Projected lookups | 5.207 | 4.716 | -9.4% | 7/12 |
+| Prepared joins | 10.944 | 9.910 | -9.4% | 7/12 |
+| Updates with empty subscriptions | 18.540 | 20.285 | +9.4% | 4/12 |
+| Updates with Out deltas | 25.798 | 27.236 | +5.6% | 7/12 |
+| Peak process RSS (MiB) | 71.564 | 141.131 | +97.2% | 0/12 |
+
+The clearest differences were membership and memory. Python had lower
+times in all 12 pairs for both membership workloads. Java's own median
+fell from 2.899 ms to 0.810 ms when switching from 2,048 individual calls
+to one batch. That makes batching a good first choice in JVM applications.
+Java used about 70 MiB more peak process memory under these JVM settings.
+
+Projected lookups and prepared joins had lower Java medians, but Java
+won only seven of 12 pairs for each. The prepared join process medians
+ranged from 7.79 to 20.00 ms on Java and from 9.30 to 44.21 ms on Python.
+The difference is too variable to justify switching runtimes for speed.
+Warmed ingest favored Python in nine pairs.
+
+### Reusable buffers and membership
+
+To repeat the three-way comparison on Linux, build `0aa8b8c` separately
+and copy its `mud.jar` and `libmud_java.so` into one directory. Build the
+current Java binding and install the Python wheel as above. Run from the
+current checkout with the original pair of artifacts in `$BASELINE`.
+
+```sh
+taskset -c 1 python java/benchmarks/compare.py --baseline "$BASELINE" --runs 6
+```
+
+The workload and runtime configuration match the comparison above. Each
+round runs Python, the Java prototype and the updated Java binding in
+fresh processes on the same CPU. Each of the six possible execution orders
+runs once. Both Java builds pass the checkpoint exchange first. The table
+reports medians across processes in milliseconds except where marked.
+The last two columns compare updated Java with the original Java prototype.
+
+| Operation | Python | Original Java | Updated Java | Change | Updated Java lower |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First ingest | 1,066.400 | 1,383.475 | 1,475.750 | +6.7% | 4/6 |
+| Warmed ingest | 1,403.918 | 1,284.483 | 1,093.384 | -14.9% | 4/6 |
+| Individual membership | 0.955 | 2.787 | 1.893 | -32.1% | 4/6 |
+| Bulk membership | 0.525 | 1.164 | 0.847 | -27.2% | 5/6 |
+| Projected lookups | 4.077 | 6.697 | 4.212 | -37.1% | 5/6 |
+| Prepared joins | 10.092 | 11.350 | 10.202 | -10.1% | 3/6 |
+| Updates with empty subscriptions | 20.263 | 22.769 | 19.519 | -14.3% | 5/6 |
+| Updates with Out deltas | 33.266 | 31.188 | 26.333 | -15.6% | 5/6 |
+| Peak process RSS (MiB) | 71.613 | 140.660 | 145.236 | +3.3% | 0/6 |
+
+The most consistent time reductions were in bulk membership, projection
+and updates. Python still had lower membership medians. The projection
+and prepared-query medians were within 4% of Python. The shared host
+showed substantial variation. For example, the original Java point loop
+ranged from 2.41 to 7.70 ms, and the updated loop from 1.31 to 2.66 ms.
+First ingest had a higher median even though the updated build was faster
+in four rounds. Treat both ingestion results and the split prepared-join
+results as inconclusive.
+
+The cost was a higher peak RSS in all six rounds, about 4.6 MiB at the
+median. The two 1 MiB limits apply to idle buffer capacity per engine.
+Growth during a large request can temporarily keep several allocations
+alive. These results cover the combined changes, including the short-key
+JNI path. They do not isolate the effect of each optimization.
+
+#### Java heap allocation
+
+This separate [HotSpot diagnostic](java/benchmarks/Allocations.java) checks
+2,048 string/integer keys, half hits, on an already populated table. It
+uses 100 warm-up batches, then averages the calling thread's allocated
+Java heap bytes over 200 batches. Run it once per build with matching
+JAR and native library paths.
+
+```sh
+javac --release 17 -cp java/target/mud.jar -d java/target/bench java/benchmarks/Allocations.java
+for dir in "$BASELINE" java/target; do
+    lib="$dir"
+    if [ "$dir" = java/target ]; then lib="$dir/release"; fi
+    taskset -c 0 java -Xms32m -Xmx512m -XX:ActiveProcessorCount=1 -XX:+UseSerialGC \
+        -Djava.library.path="$lib" -cp "$dir/mud.jar:java/target/bench" Allocations
+done
+```
+
+| Heap bytes per 2,048 keys, median of three JVMs | Original Java | Updated Java |
+| --- | ---: | ---: |
+| Individual `contains` calls | 770,048 | 0 |
+| One `containsMany` call | 292,272 | 102,439 |
+
+HotSpot eliminated the remaining short-lived Java objects in this warmed
+point loop. Other call sites and JVMs can allocate differently. These
+counters exclude JNI string conversions, direct buffers and Rust storage.

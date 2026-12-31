@@ -15,6 +15,11 @@ fn typed_probes_are_ordered_and_see_only_committed_rows() {
         vec![Text("x"), Text("out"), Int(1)],
         vec![Text("x"), Text("out"), Text("1")],
     ];
+    assert!(e.contains_ref("R", &keys[0]).unwrap());
+    assert!(!e.contains_ref("R", &keys[1]).unwrap());
+    assert!(!e.contains_ref("Absent", &keys[0]).unwrap());
+    assert!(e.contains_ref("R", &[]).is_err());
+    assert!(e.contains_ref("bad name", &keys[0]).is_err());
     assert_eq!(e.contains_many("R", &keys).unwrap(), [true, false]);
     let patterns = [
         vec![Some(Text("x")), None, Some(Int(1))],
@@ -33,6 +38,7 @@ fn typed_probes_are_ordered_and_see_only_committed_rows() {
     );
     assert!(e.query_many("R", &[vec![None]]).is_err());
     e.execute("commit").unwrap();
+    assert!(!e.contains_ref("R", &keys[0]).unwrap());
     assert_eq!(e.contains_many("R", &keys).unwrap(), [false, false]);
 }
 

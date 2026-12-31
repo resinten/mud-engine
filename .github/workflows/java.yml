@@ -1,0 +1,49 @@
+name: Java binding
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  java:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            library: libmud_java.so
+          - os: windows-latest
+            library: mud_java.dll
+          - os: macos-15
+            library: libmud_java.dylib
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build JAR and native library and run JNI checks
+        shell: bash
+        run: bash java/build.sh test
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Linux'
+        with:
+          python-version: '3.12'
+      - name: Check Python and Java checkpoint exchange
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install .
+          python java/benchmarks/compare.py --interop-only
+      - name: Stage Java distribution
+        shell: bash
+        run: |
+          mkdir -p java/target/dist
+          cp java/target/mud.jar java/target/release/${{ matrix.library }} java/README.md java/target/dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mud-java-${{ runner.os }}-${{ runner.arch }}
+          path: java/target/dist
+          if-no-files-found: error

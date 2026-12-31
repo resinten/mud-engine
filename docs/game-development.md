@@ -94,13 +94,12 @@ With the [GDExtension installed](../README.md#godot-42), call this from an item'
 ```gdscript
 func available_actions(world: MudEngine, player_id: String, item_id: String) -> Array[String]:
     var verbs: Array[String] = []
-    var command := '?CanDo(%s,%s,verb)' % [JSON.stringify(player_id), JSON.stringify(item_id)]
-    var reply: Dictionary = JSON.parse_string(world.execute(command))
-    if reply.has("error"):
-        push_error(reply.error)
+    var groups = world.query_many("CanDo", [[player_id, item_id, null]])
+    if groups == null:
+        push_error(world.last_error())
         return verbs
-    for row in reply.rows:
-        verbs.append(row.verb)
+    for row in groups[0]:
+        verbs.append(row[0])
     return verbs
 ```
 

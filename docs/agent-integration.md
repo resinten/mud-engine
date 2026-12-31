@@ -24,7 +24,7 @@ Before implementing, be able to name the **inputs**, **derived answers**, **allo
 | Host | Entry point | Response and error handling |
 |---|---|---|
 | Rust | `mud::Engine::default()`, then `execute(&str)` | Handle `Result<serde_json::Value, String>`. Use `respond` only for serialized JSON |
-| Godot 4.2+ | Install the matching native addon and retain `MudEngine.new()` | `execute(command)` returns a JSON string. Parse it once and check for `error` |
+| Godot 4.2+ | Install the matching native addon and retain `MudEngine.new()` | Use [native methods](../godot/README.md) for batches, reads and checkpoints. Check for `null` and read `last_error()`. Legacy `execute(command)` returns JSON text |
 | Python | Install distribution `resinten-mud`, import `Engine, EngineError` from `resinten_mud` | Native dictionaries and lists. Catch `EngineError`. Use `apply([...])` for atomic fact/rule changes |
 | C or C++ | Include `mud.h`, retain `mud_new()`, call `mud_execute` | Check pointers, copy UTF-8 JSON, release each response with `mud_free_string` and destroy the engine once with `mud_free` |
 | Other language | Keep a single `mud --json` subprocess alive per world | Send one command per line and wait for one JSON reply. Keep stderr separate. Treat EOF as world loss unless restored |

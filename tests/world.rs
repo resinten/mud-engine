@@ -182,3 +182,24 @@ fn indexed_join_handles_repeated_variables_constants_and_projection() {
     assert_eq!(delta["removed"].as_array().unwrap().len(), 2);
     assert_eq!(run(&mut e, "-Pair(2,3)\n?Pick(x)")["rows"], json!([]));
 }
+
+#[test]
+fn text_batches_are_atomic_and_respect_open_transactions() {
+    let mut e = Engine::default();
+    for invalid in [
+        "commit", "rollback", "begin", "?A(x)", "save x", "bad", "A(1,2)",
+    ] {
+        assert!(e.apply(["A(1)", invalid]).is_err());
+        assert!(!e.in_transaction());
+        assert_eq!(e.execute("tables").unwrap(), json!({"tables":[]}));
+    }
+    let delta = e.apply(["A(1)", "-A(1)", "A(2)", "B(x) :- A(x)"]).unwrap();
+    assert_eq!(delta["added"].as_array().unwrap().len(), 2);
+    assert!(e.exists("B(2)").unwrap());
+    e.execute("begin").unwrap();
+    e.execute("-A(2)").unwrap();
+    assert!(e.apply(["A(3)"]).is_err());
+    assert!(e.in_transaction());
+    e.execute("commit").unwrap();
+    assert!(!e.exists("B(_)").unwrap());
+}

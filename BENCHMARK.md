@@ -724,6 +724,10 @@ for short intervals and turn them off when comparing production throughput.
 
 ## Java and Python
 
+The first comparison measures the initial Java prototype at `0aa8b8c`.
+See [reusable buffers and membership](#reusable-buffers-and-membership)
+for the updated Java binding measured alongside that prototype.
+
 Use the [Java binding instructions](java/README.md#build-and-run) and
 install the Python wheel from the same revision. On Linux, pick an
 available CPU. The driver checks a Python → Java → Python checkpoint
@@ -788,8 +792,74 @@ ranged from 7.79 to 20.00 ms on Java and from 9.30 to 44.21 ms on Python.
 The difference is too variable to justify switching runtimes for speed.
 Warmed ingest favored Python in nine pairs.
 
-The Java adapter serializes inputs into a byte array per call, copies it
-across JNI and materializes the response. The Python wrapper can borrow
-strings for bulk probes. Testing buffer reuse and a specialized point-read
-path would help isolate the cost of this prototype. Results apply to the
-tested bindings and runtime settings on this shared host.
+### Reusable buffers and membership
+
+To repeat the three-way comparison on Linux, build `0aa8b8c` separately
+and copy its `mud.jar` and `libmud_java.so` into one directory. Build the
+current Java binding and install the Python wheel as above. Run from the
+current checkout with the original pair of artifacts in `$BASELINE`.
+
+```sh
+taskset -c 1 python java/benchmarks/compare.py --baseline "$BASELINE" --runs 6
+```
+
+The workload and runtime configuration match the comparison above. Each
+round runs Python, the Java prototype and the updated Java binding in
+fresh processes on the same CPU. Each of the six possible execution orders
+runs once. Both Java builds pass the checkpoint exchange first. The table
+reports medians across processes in milliseconds except where marked.
+The last two columns compare updated Java with the original Java prototype.
+
+| Operation | Python | Original Java | Updated Java | Change | Updated Java lower |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First ingest | 1,066.400 | 1,383.475 | 1,475.750 | +6.7% | 4/6 |
+| Warmed ingest | 1,403.918 | 1,284.483 | 1,093.384 | -14.9% | 4/6 |
+| Individual membership | 0.955 | 2.787 | 1.893 | -32.1% | 4/6 |
+| Bulk membership | 0.525 | 1.164 | 0.847 | -27.2% | 5/6 |
+| Projected lookups | 4.077 | 6.697 | 4.212 | -37.1% | 5/6 |
+| Prepared joins | 10.092 | 11.350 | 10.202 | -10.1% | 3/6 |
+| Updates with empty subscriptions | 20.263 | 22.769 | 19.519 | -14.3% | 5/6 |
+| Updates with Out deltas | 33.266 | 31.188 | 26.333 | -15.6% | 5/6 |
+| Peak process RSS (MiB) | 71.613 | 140.660 | 145.236 | +3.3% | 0/6 |
+
+The most consistent time reductions were in bulk membership, projection
+and updates. Python still had lower membership medians. The projection
+and prepared-query medians were within 4% of Python. The shared host
+showed substantial variation. For example, the original Java point loop
+ranged from 2.41 to 7.70 ms, and the updated loop from 1.31 to 2.66 ms.
+First ingest had a higher median even though the updated build was faster
+in four rounds. Treat both ingestion results and the split prepared-join
+results as inconclusive.
+
+The cost was a higher peak RSS in all six rounds, about 4.6 MiB at the
+median. The two 1 MiB limits apply to idle buffer capacity per engine.
+Growth during a large request can temporarily keep several allocations
+alive. These results cover the combined changes, including the short-key
+JNI path. They do not isolate the effect of each optimization.
+
+#### Java heap allocation
+
+This separate [HotSpot diagnostic](java/benchmarks/Allocations.java) checks
+2,048 string/integer keys, half hits, on an already populated table. It
+uses 100 warm-up batches, then averages the calling thread's allocated
+Java heap bytes over 200 batches. Run it once per build with matching
+JAR and native library paths.
+
+```sh
+javac --release 17 -cp java/target/mud.jar -d java/target/bench java/benchmarks/Allocations.java
+for dir in "$BASELINE" java/target; do
+    lib="$dir"
+    if [ "$dir" = java/target ]; then lib="$dir/release"; fi
+    taskset -c 0 java -Xms32m -Xmx512m -XX:ActiveProcessorCount=1 -XX:+UseSerialGC \
+        -Djava.library.path="$lib" -cp "$dir/mud.jar:java/target/bench" Allocations
+done
+```
+
+| Heap bytes per 2,048 keys, median of three JVMs | Original Java | Updated Java |
+| --- | ---: | ---: |
+| Individual `contains` calls | 770,048 | 0 |
+| One `containsMany` call | 292,272 | 102,439 |
+
+HotSpot eliminated the remaining short-lived Java objects in this warmed
+point loop. Other call sites and JVMs can allocate differently. These
+counters exclude JNI string conversions, direct buffers and Rust storage.

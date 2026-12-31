@@ -224,6 +224,7 @@ dependencies = [
 name = "mud-java"
 version = "0.1.0"
 dependencies = [
+ "cesu8",
  "jni",
  "mud",
  "serde_json",

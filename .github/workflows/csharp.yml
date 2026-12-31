@@ -1,5 +1,29 @@
 name: CSharp binding
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+    paths: &inputs
+      - '.github/workflows/csharp.yml'
+      - 'src/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - '.cargo/**'
+      - 'rust-toolchain*'
+      - 'csharp/**'
+      - 'pyproject.toml'
+      - 'python/Cargo.*'
+      - 'python/build.rs'
+      - 'python/src/**'
+      - 'python/resinten_mud/**'
+  pull_request:
+    paths: *inputs
+  workflow_dispatch:
+
+# Supersede stale PR and main builds without interrupting tags or manual runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && github.run_id || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

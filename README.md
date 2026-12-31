@@ -2,7 +2,9 @@
 
 Each engine owns one in-memory world. Download the artifact for your platform from the [Actions runs](https://github.com/resinten/mud-engine/actions/workflows/build.yml). Extract the ZIP and, on Linux or macOS, the enclosed tar.gz to preserve executable permissions. Run `./mud < demo.mud` in Bash or `mud.exe < demo.mud` in Windows cmd.
 
-Every push, pull request and manual run builds the CLI, C shared library and Godot extension for Linux x86-64, Windows x86-64 and macOS Apple Silicon. Builds are unsigned.
+The engine workflow builds unsigned CLI, C shared library and Godot extension artifacts for Linux x86-64, Windows x86-64 and macOS Apple Silicon.
+
+Engine, Python, Java and C# workflows run on relevant pull requests, changes to `main` and tag pushes. A newer run for the same pull request or `main` supersedes an older run of that workflow. To test an unmerged branch without opening a pull request, select the workflow and branch under **Actions → Run workflow**. Leave the Python publish version empty for a build-only run.
 
 ## Start here
 

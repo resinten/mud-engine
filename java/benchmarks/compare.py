@@ -110,7 +110,7 @@ def sample(cmd):
         raise SystemExit(f"{cmd[0]} exited with status {proc.returncode}")
     with proc.stdout:
         timings = dict(line.strip().split("=") for line in proc.stdout)
-    result = {k: int(v) / 1e6 for k, v in timings.items()}
+    result = {k: int(v) if k.endswith("_bytes") else int(v) / 1e6 for k, v in timings.items()}
     if rss is not None:
         result["peak_MiB"] = rss
     return result

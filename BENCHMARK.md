@@ -863,3 +863,99 @@ done
 HotSpot eliminated the remaining short-lived Java objects in this warmed
 point loop. Other call sites and JVMs can allocate differently. These
 counters exclude JNI string conversions, direct buffers and Rust storage.
+
+## Java Foreign Function and Memory experiment
+
+[Issue #36](https://github.com/resinten/mud-engine/issues/36) compares the
+existing optimized JNI transport with JDK 22's final Foreign Function and
+Memory API (FFM) calling [structured C ABI v1](C_API.md). **Keep JNI as the
+default.** The existing Java 17 package and public API are unchanged.
+
+### Reproduce
+
+Use a Linux x86-64 machine, a JDK 22+ HotSpot installation on PATH, Python
+3.10+, a C11 compiler and stable Rust. Choose an available CPU. These commands
+start at the repository root and build both libraries from the same source.
+
+```sh
+bash java/build.sh
+cargo build --locked --release --lib --no-default-features
+taskset -c 1 python3 java/benchmarks/ffm/run.py --runs 6
+taskset -c 1 python3 java/benchmarks/ffm/run.py --runs 4 --long-probes
+```
+
+The [runner](java/benchmarks/ffm/run.py) checks the C layouts, compiles
+benchmark classes outside the JAR, then checks both paths against the same
+expected answers. Tests cover rollback, duplicate keys, multiple projections,
+empty groups, signed integer limits, NULs, Unicode, invalid surrogates and
+prepared queries before and after changes. The benchmark JVMs use
+`--enable-native-access=ALL-UNNAMED` to allow classpath code to call native
+libraries. Only enable this with trusted code and matching libraries.
+
+The [experimental adapter](java/benchmarks/ffm/ForeignWorld.java) implements
+the measured subset on one thread with one live plan. It reuses a 1 MiB
+native input buffer, releases overflow blocks after each call and copies
+typed results into Java objects before recycling the result view. Its JVM
+loads `libmud.so` directly and excludes the JNI library from the search path.
+The control uses the normal JAR and `libmud_java.so`. Both use the same
+Java fact and delta records. Neither adapter shares a world with the other.
+
+### Mixed workload
+
+Medians of six alternating pairs of fresh Temurin 25.0.5.1 processes on a
+shared AMD EPYC Linux x86-64 host. Both use a 32–512 MiB heap, Serial GC,
+one active CPU and one engine thread. Each process runs the
+[Java workload](java/benchmarks/Benchmark.java) twice with fresh worlds.
+The second world supplies the warmed ingest and the medians of eleven
+timed samples after six warm-ups per operation. Inputs and rules are set
+up before timing. Output conversion is timed and validation is separate.
+
+Each ingest commits 102,400 facts with composite indexes and two rules.
+Both adapters verify the 16,384 derived Out rows with an untimed projection.
+The reads cover 2,048 alternating hits and misses. Projection and join
+each return 4,096 values. An update removes and restores 1,024 Owner
+facts in two commits. Subscribing to Out returns 1,024 changes per commit.
+
+| Operation | JNI ms | FFM ms | FFM lower time | JNI heap bytes | FFM heap bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First ingest | 1,096.87 | 1,408.81 | 0/6 | 3,280,152 | 8,059,252 |
+| Warmed ingest | 909.94 | 951.41 | 2/6 | 3,279,560 | 4,100,040 |
+| Individual membership | 2.356 | 7.570 | 1/6 | 51,216 | 542,736 |
+| Bulk membership | 0.827 | 2.800 | 1/6 | 102,432 | 84,184 |
+| Projection | 5.526 | 6.667 | 2/6 | 532,600 | 417,992 |
+| Prepared join | 9.386 | 11.912 | 2/6 | 532,600 | 417,952 |
+| Updates with no deltas | 16.599 | 18.742 | 2/6 | 67,544 | 82,648 |
+| Updates with Out deltas | 24.316 | 31.187 | 1/6 | 1,481,512 | 988,008 |
+
+HotSpot thread counters measure Java heap bytes allocated by the calling
+thread per complete operation. They exclude native allocations, other
+threads and retained memory. Linux peak process RSS includes both worlds,
+the JVM and native memory. Its medians were 155.2 MiB for JNI and 153.9 MiB
+for FFM. The small difference does not establish a memory advantage.
+
+FFM allocated 21.5% fewer Java bytes for projections and prepared joins and
+33.3% fewer with subscribed updates. These savings were consistent across
+all six pairs. They did not translate into lower median elapsed times in
+the mixed workload. Timing varied considerably on the shared machine,
+especially during JVM warm-up. FFM point timings ranged from 1.64 to
+21.38 ms per 2,048 calls.
+
+### Sustained membership
+
+To check sensitivity to warm-up, four more alternating process pairs each
+loaded one world with the same data. They ran only membership checks after
+ingestion. Each operation had 256 warm-up batches followed by 51 measured
+batches of 2,048 probes.
+
+| Operation | JNI ms | FFM ms | FFM lower time | JNI heap bytes | FFM heap bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Individual membership | 0.647 | 0.627 | 2/4 | 2,064 | 296,976 |
+| Bulk membership | 0.630 | 0.531 | 3/4 | 102,432 | 84,104 |
+
+Sustained bulk membership is a candidate for further testing. FFM's
+median was 15.8% lower and it allocated 17.9% fewer Java heap bytes.
+The point timings were close and the JNI point loop allocated just the
+boolean result array. Four pairs on a shared host are too few to predict
+a speedup for a specific game or data pipeline. A useful next experiment
+would be decoding typed deltas directly in the existing JNI binding and
+measuring allocation and pauses on a long-running update workload.

@@ -47,3 +47,19 @@ jobs:
           name: mud-java-${{ runner.os }}-${{ runner.arch }}
           path: java/target/dist
           if-no-files-found: error
+
+  ffm-experiment:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Exercise the JNI control and benchmark-only C ABI adapter
+        run: |
+          bash java/build.sh
+          cargo build --locked --release --lib --no-default-features
+          python3 java/benchmarks/ffm/run.py --runs 1

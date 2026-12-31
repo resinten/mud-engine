@@ -1,34 +1,113 @@
 import com.hackberrygroup.mud.Engine;
-import static com.hackberrygroup.mud.Engine.*;
+import com.hackberrygroup.mud.Engine.Delta;
+import com.hackberrygroup.mud.Engine.Fact;
+import com.sun.management.ThreadMXBean;
+import java.lang.management.ManagementFactory;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** Keep the workload and timing boundaries in sync with compare.py. */
 public final class Benchmark {
+    // Keep the same fact and key representations without initializing Engine
+    // (and loading the JNI library) in the standalone FFM worker.
+    private static List<Object> row(Object... fields) {
+        return Collections.unmodifiableList(Arrays.asList(fields.clone()));
+    }
+
+    private static Fact fact(String name, Object... fields) {
+        return new Fact(name, Arrays.asList(fields));
+    }
+
     private static boolean recording;
+    private static final ThreadMXBean heap = Boolean.getBoolean("mud.allocations")
+            ? ManagementFactory.getPlatformMXBean(ThreadMXBean.class) : null;
+
+    interface Plan extends AutoCloseable {
+        List<List<List<Object>>> queryMany(List<List<Object>> rows) throws Throwable;
+        void close();
+    }
+
+    // Benchmark adapters only. The production JAR still compiles on Java 17.
+    interface World extends AutoCloseable {
+        void subscribe(String... names) throws Throwable;
+        void createIndex(String name, int... columns) throws Throwable;
+        Delta apply(List<String> commands) throws Throwable;
+        Delta applyFacts(List<Fact> add, List<Fact> remove) throws Throwable;
+        default Delta applyFacts(List<Fact> add) throws Throwable { return applyFacts(add, List.of()); }
+        boolean contains(String name, Object... row) throws Throwable;
+        boolean[] containsMany(String name, List<List<Object>> rows) throws Throwable;
+        List<List<List<Object>>> queryMany(String name, List<List<Object>> rows) throws Throwable;
+        Plan prepare(String query, String... params) throws Throwable;
+        void close();
+    }
+
+    static final class Jni implements World {
+        private final Engine e = new Engine();
+        public void subscribe(String... names) { e.subscribe(names); }
+        public void createIndex(String name, int... cols) { e.createIndex(name, cols); }
+        public Delta apply(List<String> commands) { return e.apply(commands); }
+        public Delta applyFacts(List<Fact> add, List<Fact> remove) { return e.applyFacts(add, remove); }
+        public boolean contains(String name, Object... row) { return e.contains(name, row); }
+        public boolean[] containsMany(String name, List<List<Object>> rows) {
+            return e.containsMany(name, rows);
+        }
+        public List<List<List<Object>>> queryMany(String name, List<List<Object>> rows) {
+            return e.queryMany(name, rows);
+        }
+        public Plan prepare(String query, String... params) {
+            var plan = e.prepare(query, params);
+            return new Plan() {
+                public List<List<List<Object>>> queryMany(List<List<Object>> rows) {
+                    return plan.queryMany(rows);
+                }
+                public void close() { plan.close(); }
+            };
+        }
+        public void close() { e.close(); }
+    }
+
+    @FunctionalInterface
+    interface Operation<T> { T get() throws Throwable; }
+
+    private static long allocated() {
+        return heap == null ? 0 : heap.getCurrentThreadAllocatedBytes();
+    }
 
     private static void check(boolean ok) {
         if (!ok) throw new AssertionError();
     }
 
-    private static <T> void measure(String name, Supplier<T> operation, Consumer<T> verify) {
-        long[] samples = new long[11];
-        for (int i = -6; i < samples.length; i++) {
+    @FunctionalInterface
+    private interface Check<T> { void accept(T value) throws Throwable; }
+
+    private static <T> void measure(String name, Operation<T> operation, Check<T> verify) throws Throwable {
+        boolean extended = Boolean.getBoolean("mud.longProbes");
+        int count = extended ? 51 : 11;
+        long[] samples = new long[count], bytes = new long[count];
+        for (int i = extended ? -256 : -6; i < samples.length; i++) {
+            long before = allocated();
             long start = System.nanoTime();
             T result = operation.get();
             long elapsed = System.nanoTime() - start;
+            if (i >= 0) bytes[i] = allocated() - before;
             verify.accept(result);
             if (i >= 0) samples[i] = elapsed;
         }
         Arrays.sort(samples);
-        if (recording) System.out.println(name + "=" + samples[5]);
+        if (recording) {
+            System.out.println(name + "=" + samples[count / 2]);
+            if (heap != null) {
+                Arrays.sort(bytes);
+                System.out.println(name + "_bytes=" + bytes[count / 2]);
+            }
+        }
     }
 
-    private static void setup(Engine e) {
+    private static void setup(World e) throws Throwable {
         e.subscribe();
         for (String table : List.of("Watch", "Owner", "Ready", "Enabled", "Hit", "Out")) {
             e.createIndex(table, 0, 1);
@@ -56,16 +135,25 @@ public final class Benchmark {
         for (int i = 0; i < hits.length; i++) check(hits[i] == (i % 2 == 0));
     }
 
-    private static void run() {
-        try (Engine e = new Engine()) {
+    private static void run(World world) throws Throwable {
+        try (World e = world) {
             setup(e);
             var facts = data(1024);
             check(facts.size() == 102400);
+            long before = allocated();
             long start = System.nanoTime();
             var change = e.applyFacts(facts);
             long elapsed = System.nanoTime() - start;
-            check(change.added().isEmpty() && (long) e.tables("Out").get(0).get("count") == 16384);
-            System.out.println((recording ? "ingest=" : "first_ingest=") + elapsed);
+            long bytes = allocated() - before;
+            check(change.added().isEmpty() && change.removed().isEmpty());
+            if (heap == null && e instanceof Jni jni) {
+                check((long) jni.e.tables("Out").get(0).get("count") == 16384);
+            } else {
+                check(e.queryMany("Out", List.of(row(null, null))).get(0).size() == 16384);
+            }
+            String label = recording && !Boolean.getBoolean("mud.longProbes") ? "ingest" : "first_ingest";
+            System.out.println(label + "=" + elapsed);
+            if (heap != null) System.out.println(label + "_bytes=" + bytes);
 
             var owners = new ArrayList<Fact>();
             var keys = new ArrayList<List<Object>>();
@@ -96,6 +184,7 @@ public final class Benchmark {
                 return hits;
             }, Benchmark::verifyHits);
             measure("bulk", () -> e.containsMany("Out", keys), Benchmark::verifyHits);
+            if (Boolean.getBoolean("mud.longProbes")) return;
             measure("project", () -> e.queryMany("Watch", patterns), groups -> check(groups.equals(expected)));
             try (var q = e.prepare("Watch(t,x,v), Enabled(t,v)", "t", "x")) {
                 measure("prepared", () -> q.queryMany(keys), groups -> check(groups.equals(expected)));
@@ -130,12 +219,19 @@ public final class Benchmark {
         }
     }
 
-    public static void main(String[] args) {
-        if (args.length == 2) exchange(Path.of(args[0]), Path.of(args[1]));
-        else {
-            run();
-            recording = true;
-            run();
+    static void compare(Supplier<World> factory) throws Throwable {
+        if (Boolean.getBoolean("mud.allocations")) {
+            if (heap == null || !heap.isThreadAllocatedMemorySupported())
+                throw new UnsupportedOperationException("requires HotSpot allocation counters");
+            heap.setThreadAllocatedMemoryEnabled(true);
         }
+        if (!Boolean.getBoolean("mud.longProbes")) run(factory.get());
+        recording = true;
+        run(factory.get());
+    }
+
+    public static void main(String[] args) throws Throwable {
+        if (args.length == 2) exchange(Path.of(args[0]), Path.of(args[1]));
+        else compare(Jni::new);
     }
 }

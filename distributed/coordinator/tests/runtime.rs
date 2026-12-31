@@ -16,7 +16,12 @@ struct Client {
 
 impl Client {
     fn start(state: Option<&Path>, shards: usize) -> Self {
+        Self::with_options(state, shards, &[])
+    }
+
+    fn with_options(state: Option<&Path>, shards: usize, args: &[&str]) -> Self {
         let mut cmd = binary();
+        cmd.args(args);
         if let Some(path) = state {
             cmd.arg("--state").arg(path);
         }
@@ -313,4 +318,143 @@ fn invalid_adapter_settings_do_not_create_local_state() {
         assert!(output.stdout.is_empty());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
+}
+
+#[test]
+fn schedules_count_only_committed_batches_and_retry_after_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::with_options(
+        Some(dir.path()),
+        2,
+        &["--durability", "checkpoint", "--checkpoint-every", "2"],
+    );
+    let first = r#"{"epoch":1,"changes":["A(0)","A(1)"]}"#;
+    let one = c.call(first);
+    assert_eq!(c.call(first), one);
+    assert!(c.call("A(0,1)")["error"].is_string());
+    c.call("begin");
+    c.call("A(2)");
+    c.call("rollback");
+    assert_eq!(c.call("status")["durable_epoch"], 0);
+    assert!(!dir.path().join("CURRENT").exists());
+    let second = r#"{"epoch":2,"changes":["B(t) :- A(t)"]}"#;
+    let two = c.call(second);
+    assert_eq!(c.call("status")["checkpoint_epoch"], 2);
+    assert!(!dir.path().join("batch-1").exists());
+    assert_eq!(c.call("-A(0)")["epoch"], 3);
+    assert_eq!(c.call("status")["durable_epoch"], 2);
+    c.stop();
+    let mut c = Client::start(Some(dir.path()), 2);
+    assert_eq!(c.call(second), two);
+    assert_eq!(c.call("?B(t)")["rows"], json!([{"t":0},{"t":1}]));
+    assert_eq!(c.call("status")["durability"], "checkpoint");
+    assert_eq!(c.call("status")["checkpoint_interval"], 300);
+}
+
+#[test]
+fn halt_and_restore_rewinds_journal_schema_rules_and_subscriptions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::start(Some(dir.path()), 2);
+    assert_eq!(c.call("halt")["halted"], true);
+    assert!(c.call("restore")["error"].is_string());
+    assert_eq!(c.call("resume")["halted"], false);
+    c.call("subscribe [\"B\"]");
+    let batch = r#"{"epoch":1,"changes":["A(0)","A(1)","B(t) :- A(t)"]}"#;
+    let original = c.call(batch);
+    assert_eq!(c.call("checkpoint")["checkpoint"], 1);
+    c.call("-A(0)");
+    c.call("Extra(1)");
+    c.call("-B(t) :- A(t)");
+    assert!(c.call("restore")["error"].is_string());
+    assert_eq!(c.call("halt")["epoch"], 4);
+    for cmd in ["begin", "A(4)", "-A(1)", "subscribe *", batch, "restore 3"] {
+        assert!(c.call(cmd)["error"].is_string(), "{cmd}");
+    }
+    assert_eq!(c.call("?A(0)")["rows"], json!([]));
+    assert_eq!(c.call("restore 1")["restored"], 1);
+    assert_eq!(c.call("status")["halted"], true);
+    assert_eq!(c.call("?B(t)")["rows"], json!([{"t":0},{"t":1}]));
+    assert_eq!(c.call("tables Extra")["tables"], json!([]));
+    assert_eq!(c.call("resume")["halted"], false);
+    assert_eq!(c.call(batch), original);
+    assert_eq!(c.call("-A(1)")["removed"], json!([{"table":"B","row":[1]}]));
+    assert_eq!(c.call("Extra(0,2)")["epoch"], 3);
+    c.stop();
+    let mut c = Client::start(Some(dir.path()), 2);
+    assert_eq!(c.call("?B(t)")["rows"], json!([{"t":0}]));
+    assert_eq!(c.call("halt")["epoch"], 3);
+    assert_eq!(c.call("restore")["restored"], 1);
+    c.stop();
+    let mut c = Client::start(Some(dir.path()), 2);
+    assert_eq!(c.call("status")["epoch"], 1);
+    assert_eq!(c.call("?B(1)")["rows"], json!([{}]));
+}
+
+#[test]
+fn idle_timer_checkpoints_only_committed_data_and_pauses_during_halt() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::with_options(
+        Some(dir.path()),
+        2,
+        &[
+            "--durability",
+            "checkpoint",
+            "--checkpoint-interval",
+            "1",
+            "--checkpoint-every",
+            "100",
+        ],
+    );
+    assert_eq!(c.call("A(0)")["epoch"], 1);
+    c.call("begin");
+    c.call("A(1)");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    // No stdin traffic while waiting. Observe a shard to prove timer wakeup.
+    while !dir.path().join("snapshot-1-1.mud").exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(c.call("status")["checkpoint_epoch"], 1);
+    assert_eq!(c.call("commit")["epoch"], 2);
+    c.call("halt");
+    std::thread::sleep(Duration::from_millis(1150));
+    assert_eq!(c.call("status")["checkpoint_epoch"], 1);
+    assert_eq!(c.call("restore")["restored"], 1);
+    assert_eq!(c.call("?A(1)")["rows"], json!([]));
+}
+
+#[test]
+fn invalid_checkpoint_arguments_are_rejected() {
+    for args in [
+        vec!["--checkpoint-every", "1"],
+        vec!["--durability", "checkpoint"],
+        vec!["--state", "unused", "--checkpoint-interval", "-1"],
+        vec!["--state", "unused", "--durability", "typo"],
+    ] {
+        assert!(!binary().args(args).output().unwrap().status.success());
+    }
+}
+
+#[test]
+fn failed_live_restore_never_serves_partial_state_or_truncates_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut c = Client::start(Some(path), 2);
+    c.call(r#"{"epoch":1,"changes":["A(0)","A(1)"]}"#);
+    c.call("checkpoint");
+    c.call("-A(0)");
+    let current = fs::read(path.join("CURRENT")).unwrap();
+    let shard = path.join("snapshot-1-1.mud");
+    let data = fs::read(&shard).unwrap();
+    fs::write(&shard, b"damaged").unwrap();
+    c.call("halt");
+    c.write("restore 1");
+    assert!(!c.child.wait().unwrap().success());
+    assert_eq!(c.output.read_line(&mut String::new()).unwrap(), 0);
+    assert_eq!(fs::read(path.join("CURRENT")).unwrap(), current);
+    fs::write(shard, data).unwrap();
+    let mut c = Client::start(Some(path), 2);
+    assert_eq!(c.call("?A(t)")["rows"], json!([{"t":1}]));
+    assert_eq!(c.call("status")["durable_epoch"], 2);
 }

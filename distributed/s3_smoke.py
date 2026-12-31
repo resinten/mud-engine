@@ -23,8 +23,11 @@ def emulator():
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     app = DomainDispatcherApplication(create_backend_app)
     deny = set()
+    writes = []
 
     def endpoint(environ, respond):
+        if environ["REQUEST_METHOD"] in {"PUT", "POST", "DELETE"}:
+            writes.append((environ["REQUEST_METHOD"], environ["PATH_INFO"]))
         if (environ["REQUEST_METHOD"] == "PUT"
                 and any(environ["PATH_INFO"].endswith(k) for k in deny)):
             respond("403 Forbidden", [("Content-Type", "application/xml")])
@@ -45,7 +48,7 @@ def emulator():
     try:
         client = boto3.client("s3", endpoint_url=url)
         client.create_bucket(Bucket=BUCKET)
-        yield client, deny
+        yield client, deny, writes
     finally:
         server.shutdown()
         server.server_close()
@@ -75,7 +78,7 @@ def test_recovery(client, deny):
     first = '{"epoch":1,"changes":["A(0)","A(1)","B(t) :- A(t)"]}'
     second = '{"epoch":2,"changes":["-A(1)","A(2)"]}'
     third = '{"epoch":3,"changes":["A(3)"]}'
-    one = run([first])[0]
+    one = run([first], "--durability", "journal")[0]
     assert one["epoch"] == 1
     retry, snap, two = run([first, "checkpoint", second], "--state-adapter", "mud-state-s3")
     assert retry == one and snap["checkpoint"] == 1 and two["epoch"] == 2
@@ -137,8 +140,74 @@ def test_multipart(client):
     print("Restored a multipart shard larger than 8 MiB")
 
 
+def test_checkpoint_only(deny, writes):
+    uri = f"s3://{BUCKET}/checkpoint-only"
+    writes.clear()
+    # An ordinary EOF must also leave a new prefix untouched.
+    first, status = run(["A(0)", "status"], uri=uri)
+    assert status["durability"] == "checkpoint" and status["checkpoint_interval"] == 300
+    assert first["epoch"] == 1 and status["durable_epoch"] == 0 and not writes
+    with subprocess.Popen([CLUSTER, "--state", uri, "--checkpoint-every", "3"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        def call(line):
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+            return json.loads(proc.stdout.readline())
+
+        assert call("status")["epoch"] == 0
+        assert call("A(1)")["epoch"] == 1
+        assert call("A(0)")["epoch"] == 2
+        assert not writes
+        third = '{"epoch":3,"changes":["B(t) :- A(t)"]}'
+        reply = call(third)
+        assert reply["epoch"] == 3 and call("status")["durable_epoch"] == 3
+        assert any(path.endswith("snapshot-3-0.mud") for _, path in writes)
+        assert not any(path.endswith(("batch-1", "batch-2")) for _, path in writes)
+        writes.clear()
+        assert call("-A(1)")["epoch"] == 4
+        assert call("halt")["halted"]
+        assert call("restore 3")["restored"] == 3
+        assert call("?B(1)")["rows"] == [{}]
+        assert not call("resume")["halted"]
+        assert call(third) == reply
+        assert call("A(4)")["epoch"] == 4
+        assert not writes
+        assert call("checkpoint")["checkpoint"] == 4
+        assert writes
+        writes.clear()
+        assert call("checkpoint")["checkpoint"] == 4
+        assert call("A(5)")["epoch"] == 5
+        proc.stdin.close()
+        assert proc.wait(timeout=10) == 0
+    status, rows = run(["status", "?B(t)"], uri=uri)
+    assert status["epoch"] == 4 and rows["rows"] == [{"t": 0}, {"t": 1}, {"t": 4}]
+    assert not writes
+    print("No S3 writes on startup, normal commits, restore or exit between checkpoints")
+
+    fresh = f"s3://{BUCKET}/interrupted"
+    deny.add("snapshot-1-1.mud")
+    run(["A(0)"], "--checkpoint-every", "1", uri=fresh, fail=True)
+    deny.clear()
+    assert run(["status"], uri=fresh)[0]["epoch"] == 0
+    assert run(["A(1)", "checkpoint"], uri=fresh)[1]["checkpoint"] == 1
+    print("Recovered a fresh prefix after a failed initial checkpoint")
+
+    # Transition a live journal to checkpoints without losing its durable suffix.
+    journal = f"s3://{BUCKET}/journal"
+    run(["A(1)", "checkpoint", "A(2)"], "--durability", "journal", uri=journal)
+    status, _, restored, _, _ = run(["status", "halt", "restore 1", "resume", "A(3)"], uri=journal)
+    assert status["durability"] == "journal" and restored["restored"] == 1
+    assert run(["?A(t)"], uri=journal)[0]["rows"] == [{"t": 1}, {"t": 3}]
+    run(["A(4)", "checkpoint"], "--durability", "checkpoint", uri=journal)
+    status, rows = run(["status", "?A(t)"], uri=journal)
+    assert status["durability"] == "checkpoint" and status["checkpoint_epoch"] == 3
+    assert rows["rows"] == [{"t": 1}, {"t": 3}, {"t": 4}]
+    print("Verified persistent rollback and migration from journal to checkpoint mode")
+
+
 if __name__ == "__main__":
-    with emulator() as (client, deny):
+    with emulator() as (client, deny, writes):
+        test_checkpoint_only(deny, writes)
         test_recovery(client, deny)
         test_multipart(client)
         for uri in ["s3://bucket", "s3://bucket/", "s3://user:secret@bucket/test",

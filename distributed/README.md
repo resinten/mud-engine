@@ -40,9 +40,12 @@ Put the tenant, zone or other ownership key **first in every predicate**. Choose
 | `begin`, `commit`, `rollback` | Buffer one transaction, publish its net delta or discard it. Validation runs at commit. Reads see the previous committed state. |
 | `?Player(0,name)` | Read the current rows. |
 | `tables`, `rules Can` | List tables with global counts or rules, optionally by prefix. |
-| `status` | Show the committed epoch, checkpoint epoch, transaction and persistence flags, and row counts by shard. |
+| `status` | Inspect live, durable and checkpoint epochs, scheduling, halt state and per-shard counts. |
 | `subscribe ["CanTake"]`, `subscribe []`, `subscribe *` | Emit changes for specific tables, none or all. All views remain queryable. Defaults to all on each new session. |
-| `checkpoint` | Save a coordinated snapshot when running with `--state DIR`. |
+| `checkpoint` | Save a coordinated snapshot now when running with `--state`. |
+| `halt` | Pause writes and automatic checkpoints. Queries and explicit checkpoints remain available. |
+| `restore` or `restore 42` | While halted, discard changes since the latest complete checkpoint. The optional number checks its epoch. |
+| `resume` | Allow writes and automatic checkpoints again. |
 
 Every successful transaction advances the epoch, including a no-op. A standalone mutation is a transaction. A client error returns an `error` field and cancels any open batch. Send one request at a time and consume its response before sending more.
 
@@ -75,7 +78,7 @@ The coordinator prints one JSON line on **stderr** with the assigned port, a fre
 The stock client displays “Attached to game”. You are connected to the coordinator and can inspect all shards. Try `status`, `tables`, `rules Can` or `?Player(zone,name)`. Type `:quit` to detach. For scripts, use `mud --connect PORT --json` with `MUD_DEBUG_TOKEN` set privately.
 
 - **`--debug`** allows inspection only. Choose it when an application owns the sequence of numbered batches.
-- **`--debug-write`** also allows fact and rule edits, transactions and `checkpoint`. Every console commit advances the shared epoch and replaces the previous retry record. Pause or coordinate numbered producers before editing. Only the console receives its commit response. The producer's subscription filter applies to the delta. Queries can still inspect every view.
+- **`--debug-write`** also allows fact and rule edits, transactions, `checkpoint`, `halt`, `restore` and `resume`. Every console commit advances the shared epoch and replaces the previous retry record. Pause or coordinate numbered producers before editing. Only the console receives its commit response. The producer's subscription filter applies to the delta. Queries can still inspect every view.
 - Stdin and the console stage separate batches. Reads see committed data. An open stdin transaction blocks console edits. Disconnecting drops uncommitted console changes. A command already submitted may finish after disconnect. Only stdin can change subscriptions or send numbered batches.
 - One authenticated client can connect at a time, on 127.0.0.1 only. For a remote coordinator, tunnel the port over SSH, for example `ssh -N -L 127.0.0.1:49152:127.0.0.1:49152 user@coordinator`, then connect locally. The console protocol by itself is unencrypted. Use trusted development environments and keep stderr out of shared logs.
 - The client accepts commands up to 64 KiB and times out after ten seconds without response data. Long queries and checkpoints block the coordinator. If the client disconnects, reconnect and inspect `status` before retrying. For long checkpoints use stdin.
@@ -99,7 +102,7 @@ python3 -m pip install ./mud_state_s3-*.whl
 ./mud-cluster --workers 4 --state s3://my-bucket/streams/orders
 ```
 
-The wheel comes with the cluster archive. From source use `python3 -m pip install ./distributed/adapters/s3` in the repository root. Both the journal and checkpoints go to S3. Each acknowledged batch waits for two S3 writes. Use a single active coordinator per prefix and batch changes to amortize latency.
+The wheel comes with the cluster archive. From source use `python3 -m pip install ./distributed/adapters/s3` in the repository root. Use a single active coordinator per prefix. **New S3 worlds write only at checkpoints.** An acknowledged batch can still be lost before the next successful checkpoint. Keep the source available for replay. Existing journaled worlds keep journaling unless you explicitly switch modes.
 
 See [State adapters](STATE.md) for credentials, recovery, permissions, costs and the executable plugin protocol.
 
@@ -112,11 +115,43 @@ See [State adapters](STATE.md) for credentials, recovery, permissions, costs and
 
 Use 1–256 local workers or repeat `--ssh` once per remote worker. Install the same `mud-cluster` build for each host's architecture on its noninteractive PATH. Use trusted hosts with preconfigured SSH authentication and verified host keys. The coordinator invokes `mud-cluster worker` over each private SSH session. SSH config aliases work. Remote startup scripts must keep stdout clear. Closing a session discards the worker's world.
 
-Use a dedicated private directory on a durable local filesystem for `--state`. One coordinator holds an exclusive lock. It stages mutations on all affected workers before committing. Only the coordinator can observe workers. It serializes requests and publishes the checksummed journal entry and updated `CURRENT` before sending a successful reply. On transport, publication or commit failure it stops. A lost response may represent a committed batch. Restart with the same directory and worker count, then resend the last numbered request.
+For local state, choose a dedicated directory on a durable filesystem. An exclusive lock prevents a second local writer. The coordinator serializes commands and stages changes on every affected worker before committing. Transport, publication and worker failures stop the coordinator. After restarting with the same location and worker count, read `status` to find the recovered epoch.
 
-### When to checkpoint
+### Checkpoint frequency
 
-Snapshots are **manual and synchronous**. There is no timer or automatic snapshot on exit. With `--state DIR`, every acknowledged mutation is already journaled. Send `checkpoint` between transactions to limit disk use and restart work. A driver can trigger it after a chosen number of successful commits. Use `status` to compare `epoch` with `checkpoint_epoch` (null without persistence, zero before the first snapshot).
+```sh
+./mud-cluster --state s3://my-bucket/streams/orders --checkpoint-interval 60 --checkpoint-every 500
+./mud-cluster --state ./data --durability checkpoint --checkpoint-interval 0
+```
+
+The first command checkpoints after 60 seconds of unsaved changes or 500 successful batches, whichever comes first. The second uses manual checkpoints only. These flags require `--state`.
+
+| Setting | Behavior |
+| --- | --- |
+| `--durability checkpoint` | New S3 and other adapter locations default to this mode. Only checkpoints persist new batches. The default interval is 300 seconds. |
+| `--durability journal` | New local directories and existing journaled worlds default to this mode. Each successful commit is durable. Automatic snapshots default to off. |
+| `--checkpoint-every N` | Snapshot on the Nth committed batch since the last checkpoint. Retries, errors and rollbacks do not advance the count. A successful no-op advances the epoch. |
+| `--checkpoint-interval SECONDS` | Start the clock on the first unsaved commit. It runs even with idle stdin. A clean cluster never snapshots on a timer. |
+
+Supplying either frequency flag replaces the default schedule. Zero disables that trigger. Pass the flags again on restart. A timer can snapshot committed state while a client has buffered a transaction. It never includes uncommitted writes. Automatic snapshots run synchronously on the coordinator and produce no extra response lines. A busy coordinator may start a timed snapshot late. There is **no implicit checkpoint on exit**. Before a planned stop, halt producers, send `checkpoint` and wait for the reply.
+
+### Restore from a client
+
+Use stdin or an authenticated write-enabled debug terminal. Pause the source first, finish open transactions and inspect `status`. For example, if checkpoint 42 is the recovery target, run
+
+```text
+halt
+status
+restore 42
+?Player(zone,name)
+resume
+```
+
+`halt` keeps the process running and suspends automatic checkpoints. It invalidates earlier staged debug writes. Only the latest completed checkpoint is retained. `restore 42` refuses to proceed if the latest checkpoint is different. Bare `restore` uses the latest checkpoint. **Restore discards all later changes, including durable journal entries.** After restore the cluster remains halted so you can inspect it and reset source offsets. The next batch after `resume` in this example is 43. Halt is session-local to the running coordinator and clears on restart. Normal startup recovers the latest durable state, including any published journal tail.
+
+`status` exposes `epoch` (live), `durable_epoch` (restart point), and `checkpoint_epoch` (explicit restore point). A null durable epoch means persistence is disabled. Checkpoint epoch zero means no snapshot yet. Persist source offsets only through the durable epoch. After a crash, replay all missing inputs in order. Rollback emits no compensating deltas to external sinks. Coordinate those systems separately.
+
+### Checkpoint publication
 
 1. The coordinator pauses command processing at the latest committed epoch. Repeating a checkpoint at that epoch is a no-op.
 2. Each worker in turn saves its complete local state. The coordinator streams and checksums each shard file, then syncs it locally or uploads it through the adapter. All workers stay at the same epoch throughout.
@@ -128,6 +163,8 @@ With local storage, allow disk for the journal and old and new snapshots on the 
 ## Scope of this first version
 
 This is an experimental single-coordinator runtime. State can span multiple workers' RAM. The coordinator holds the current batch, its output, the latest retry record and any query results in memory. Filter subscriptions and prefer bounded queries. Client lines and transactions are limited to 8 MiB. A client line exceeding that size or a worker frame over 64 MiB ends the session. Binary snapshot transfers stream separately.
+
+Plan capacity using the largest shard and total encoded snapshot size. The coordinator streams one shard through disk at a time. Each worker encodes its full shard in memory and, on restore, releases the old world before loading the encoded bytes and rebuilding indexes. A failed live import stops the cluster before it can serve a mixed world. Checkpoints still pause commits for the full serial export. For example, 1 TiB of encoded data over a single 10 Gbit/s link takes at least 14.7 minutes per pass before serialization, disk or upload overhead. Measure actual snapshot bytes and pause times before choosing an interval. Terabyte-scale operation is unverified.
 
 There is no automatic failover, cross-key exchange, replication of fact data, online resharding or broker integration. Back up the coordinator state while stopped. Keep using the same binary version with existing state during this experimental phase.
 

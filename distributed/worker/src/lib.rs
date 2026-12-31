@@ -25,6 +25,7 @@ pub fn run(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     }
     send(&mut output, &Reply::Ok(json!(VERSION)))?;
     let mut engine = Engine::default();
+    let mut subscribed: Option<Vec<String>> = None;
     while let Some(request) = receive(&mut input)? {
         let reply = match request {
             Request::Hello(_) => return Err(io::Error::other("unexpected handshake")),
@@ -35,9 +36,13 @@ pub fn run(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
             Request::Tables => engine.execute("tables"),
             Request::Rules => engine.execute("rules"),
             Request::Query(body) => engine.execute(&format!("?{body}")),
-            Request::Subscribe(Some(names)) => engine.subscribe(names).map(|_| Value::Null),
+            Request::Subscribe(Some(names)) => engine.subscribe(names.clone()).map(|_| {
+                subscribed = Some(names);
+                Value::Null
+            }),
             Request::Subscribe(None) => {
                 engine.subscribe_all();
+                subscribed = None;
                 Ok(Value::Null)
             }
             Request::Export => {
@@ -54,7 +59,14 @@ pub fn run(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
                 let dir = tempfile::tempdir()?;
                 let path = dir.path().join("world.mud");
                 transfer(&mut input, &mut File::create(&path)?, len)?;
-                engine.load(path).map(|_| Value::Null)
+                // Import failure is fatal. Release the old world before
+                // allocating a decoded shard and rebuilding its indexes.
+                engine = Engine::default();
+                engine.load(path).map_err(io::Error::other)?;
+                if let Some(names) = &subscribed {
+                    engine.subscribe(names.clone()).map_err(io::Error::other)?;
+                }
+                Ok(Value::Null)
             }
         };
         send(&mut output, &reply)?;

@@ -14,8 +14,22 @@ use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Durability {
+    #[default]
+    Journal,
+    Checkpoint,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Head {
+    // Manifests written before the policy existed always journaled.
+    #[serde(default)]
+    durability: Durability,
+    // Prevent an ETag from reverting to a prior value after a deliberate rewind.
+    #[serde(default)]
+    rewinds: u64,
     version: u32,
     workers: usize,
     epoch: u64,
@@ -91,6 +105,8 @@ pub struct Record {
 pub struct Store {
     backend: Box<dyn Backend>,
     head: Head,
+    pub durability: Durability,
+    initialized: bool,
 }
 
 fn write(backend: &mut dyn Backend, key: &str, value: &impl Serialize) -> io::Result<()> {
@@ -126,12 +142,24 @@ fn checksum(file: &mut File) -> io::Result<u32> {
 }
 
 impl Store {
-    pub fn open(path: PathBuf, workers: usize, adapter: Option<&OsStr>) -> io::Result<Self> {
-        let (mut backend, current) = backend::open(path, adapter)?;
+    pub fn open(
+        path: PathBuf,
+        workers: usize,
+        adapter: Option<&OsStr>,
+        requested: Option<Durability>,
+    ) -> io::Result<Self> {
+        let (backend, current) = backend::open(path, adapter)?;
+        let initialized = current.is_some();
         let head: Head = if let Some(file) = current {
             read(file, "CURRENT")?
         } else {
-            let head = Head {
+            Head {
+                durability: if backend.writer().is_empty() {
+                    Durability::Journal
+                } else {
+                    Durability::Checkpoint
+                },
+                rewinds: 0,
                 version: VERSION,
                 workers,
                 epoch: 0,
@@ -139,12 +167,31 @@ impl Store {
                 checksums: vec![],
                 writers: BTreeMap::new(),
                 snapshot_writer: String::new(),
-            };
-            write(backend.as_mut(), "CURRENT", &head)?;
-            head
+            }
         };
         head.validate(workers, backend.writer())?;
-        Ok(Self { backend, head })
+        let durability = requested.unwrap_or(head.durability);
+        let mut store = Self {
+            backend,
+            head,
+            durability,
+            initialized,
+        };
+        if durability == Durability::Journal {
+            store.initialize()?;
+        }
+        Ok(store)
+    }
+
+    // On first publication reserve an empty generation before uploading
+    // anything. An interrupted first snapshot can then be retried safely.
+    fn initialize(&mut self) -> io::Result<()> {
+        if !self.initialized {
+            self.head.durability = self.durability;
+            write(self.backend.as_mut(), "CURRENT", &self.head)?;
+            self.initialized = true;
+        }
+        Ok(())
     }
 
     pub fn snapshot(&self) -> u64 {
@@ -165,6 +212,10 @@ impl Store {
     }
 
     pub fn publish(&mut self, record: &Record) -> io::Result<()> {
+        if self.durability == Durability::Checkpoint {
+            return Ok(());
+        }
+        self.head.durability = self.durability;
         let writer = self.backend.writer();
         if !writer.is_empty()
             && self.head.writers.values().next_back().map(String::as_str) != Some(writer)
@@ -193,11 +244,12 @@ impl Store {
         Ok(self.head.snapshot)
     }
 
-    pub fn checkpoint(&mut self, peers: &mut [Peer]) -> io::Result<()> {
-        let epoch = self.head.epoch;
+    pub fn checkpoint(&mut self, peers: &mut [Peer], latest: &Record) -> io::Result<()> {
+        let epoch = latest.epoch;
         if self.head.snapshot == epoch {
             return Ok(());
         }
+        self.initialize()?;
         let writer = self.backend.writer().to_owned();
         let mut checksums = Vec::new();
         for (i, peer) in peers.iter_mut().enumerate() {
@@ -206,16 +258,23 @@ impl Store {
             checksums.push(checksum(file.as_file_mut())?);
             self.backend.put(&shard(&writer, epoch, i), file)?;
         }
-        // Keep the latest request for retry even if it came from an earlier writer.
-        let writers = self
-            .head
-            .writers
-            .values()
-            .next_back()
-            .map(|id| (epoch, id.clone()))
-            .into_iter()
-            .collect();
+        // Checkpoint-only mode saves just the retry record at the durable cut.
+        let mut writers = BTreeMap::new();
+        if epoch > self.head.epoch {
+            write(
+                self.backend.as_mut(),
+                &key(&writer, &format!("batch-{epoch}")),
+                latest,
+            )?;
+            if !writer.is_empty() {
+                writers.insert(epoch, writer.clone());
+            }
+        } else if let Some(id) = self.head.writers.values().next_back() {
+            writers.insert(epoch, id.clone());
+        }
         let next = Head {
+            durability: self.durability,
+            rewinds: self.head.rewinds,
             version: VERSION,
             workers: peers.len(),
             epoch,
@@ -226,20 +285,59 @@ impl Store {
         };
         write(self.backend.as_mut(), "CURRENT", &next)?;
         let old = std::mem::replace(&mut self.head, next);
-        // Only reclaim objects made unreachable by a successful publication.
-        let mut obsolete = (old.snapshot.max(1)..epoch)
-            .map(|n| old.journal(n))
-            .chain((0..old.checksums.len()).map(|i| old.shard(i)));
+        // Only the previously durable suffix exists. Never enumerate skipped
+        // in-memory epochs when reclaiming a checkpoint-only generation.
+        let end = old.epoch.min(epoch - 1);
+        self.reclaim(
+            (old.snapshot.max(1)..=end)
+                .map(|n| old.journal(n))
+                .chain((0..old.checksums.len()).map(|i| old.shard(i))),
+        );
+        Ok(())
+    }
+
+    // Called only after all workers and the saved retry record were restored.
+    // In checkpoint-only mode there is normally no published suffix to remove.
+    pub fn rewind(&mut self) -> io::Result<()> {
+        let snapshot = self.head.snapshot;
+        if self.head.epoch == snapshot {
+            return Ok(());
+        }
+        let mut writers = BTreeMap::new();
+        if let Some(id) = self.head.writers.get(&snapshot) {
+            writers.insert(snapshot, id.clone());
+        }
+        let next = Head {
+            durability: self.durability,
+            rewinds: self
+                .head
+                .rewinds
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("rewind count exhausted"))?,
+            version: VERSION,
+            workers: self.head.workers,
+            epoch: snapshot,
+            snapshot,
+            checksums: self.head.checksums.clone(),
+            writers,
+            snapshot_writer: self.head.snapshot_writer.clone(),
+        };
+        write(self.backend.as_mut(), "CURRENT", &next)?;
+        let old = std::mem::replace(&mut self.head, next);
+        self.reclaim((snapshot + 1..=old.epoch).map(|n| old.journal(n)));
+        Ok(())
+    }
+
+    fn reclaim(&mut self, mut obsolete: impl Iterator<Item = String>) {
         loop {
             let keys: Vec<_> = obsolete.by_ref().take(1000).collect();
             if keys.is_empty() {
                 break;
             }
             if let Err(e) = self.backend.remove(&keys) {
-                eprintln!("mud-cluster: checkpoint published, cleanup incomplete: {e}");
+                eprintln!("mud-cluster: state published, cleanup incomplete: {e}");
                 break;
             }
         }
-        Ok(())
     }
 }

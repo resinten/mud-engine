@@ -11,15 +11,19 @@ use peer::Peer;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
-use store::Store;
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+use std::time::Duration;
+use store::{Durability, Store};
 
 const HELP: &str = "Usage: mud-cluster [--workers N | --ssh HOST ...] [--state DIR|s3://BUCKET/PREFIX] [--state-adapter PROGRAM]
+       [--durability journal|checkpoint] [--checkpoint-every N] [--checkpoint-interval SECONDS]
        mud-cluster worker   (private stdin/stdout worker protocol)
 
 Starts two local workers by default. No configuration, listener or persistent
-state is required. Repeat --ssh HOST once per remote shard. --state DIR
-enables a single-writer journal and the checkpoint command. S3 uses the
-optional mud-state-s3 executable. Use --state-adapter for other backends.
+state is required. Repeat --ssh HOST once per remote shard. New local
+directories journal each commit. New adapter locations save at checkpoints
+only (default 300 seconds after the first unsaved batch). Either frequency
+flag overrides that default. Zero disables that trigger. S3 uses mud-state-s3.
 
 Use the same first argument in every predicate of a rule or join.
   Player(\"tom\")
@@ -27,7 +31,7 @@ Use the same first argument in every predicate of a rule or join.
   ?CanPlay(name)
   status
 Other commands: begin, commit, rollback, tables, rules, subscribe [\"CanPlay\"],
-subscribe *, checkpoint. One JSON response per input line.";
+subscribe *, checkpoint, halt, restore [expected-epoch], resume. One JSON response per input line.";
 
 fn run() -> io::Result<()> {
     let mut args = std::env::args().skip(1).peekable();
@@ -38,6 +42,11 @@ fn run() -> io::Result<()> {
     let mut hosts = Vec::new();
     let mut path = None;
     let mut adapter = None;
+    let mut durability = None;
+    let mut every = None;
+    let mut interval = None;
+    #[cfg(not(feature = "debug-server"))]
+    let debug: Option<bool> = None;
     #[cfg(feature = "debug-server")]
     let mut debug = None;
     while let Some(arg) = args.next() {
@@ -62,6 +71,29 @@ fn run() -> io::Result<()> {
             "--ssh" if count.is_none() => {
                 hosts.push(args.next().ok_or_else(|| io::Error::other(HELP))?);
             }
+            "--durability" if durability.is_none() => {
+                durability = Some(match args.next().as_deref() {
+                    Some("journal") => Durability::Journal,
+                    Some("checkpoint") => Durability::Checkpoint,
+                    _ => return Err(io::Error::other("expected --durability journal|checkpoint")),
+                });
+            }
+            "--checkpoint-every" if every.is_none() => {
+                every = Some(
+                    args.next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .ok_or_else(|| io::Error::other("expected --checkpoint-every N"))?,
+                );
+            }
+            "--checkpoint-interval" if interval.is_none() => {
+                interval = Some(
+                    args.next()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .ok_or_else(|| {
+                            io::Error::other("expected --checkpoint-interval SECONDS")
+                        })?,
+                );
+            }
             "--state-adapter" if adapter.is_none() => {
                 adapter = Some(PathBuf::from(
                     args.next()
@@ -83,22 +115,35 @@ fn run() -> io::Result<()> {
     if !(1..=256).contains(&n) {
         return Err(io::Error::other("expected 1 to 256 workers"));
     }
-    if path.is_none() && adapter.is_some() {
-        return Err(io::Error::other("--state-adapter requires --state"));
+    if path.is_none()
+        && (adapter.is_some() || every.is_some() || interval.is_some() || durability.is_some())
+    {
+        return Err(io::Error::other(
+            "checkpoint and storage settings require --state",
+        ));
     }
     let store = path
-        .map(|path| Store::open(path, n, adapter.as_ref().map(|a| a.as_os_str())))
+        .map(|path| Store::open(path, n, adapter.as_ref().map(|a| a.as_os_str()), durability))
         .transpose()?;
+    let default_timer = every.is_none()
+        && store
+            .as_ref()
+            .is_some_and(|s| s.durability == Durability::Checkpoint);
+    let interval = Duration::from_secs(
+        interval
+            .unwrap_or(if default_timer { 300 } else { 0 })
+            .into(),
+    );
     let peers = (0..n)
         .map(|i| Peer::spawn(hosts.get(i).map(String::as_str)))
         .collect::<io::Result<Vec<_>>>()?;
-    let mut cluster = Cluster::start(peers, store).map_err(|e| match e {
-        Error::Fatal(e) => e,
-        Error::Rejected(msg) => io::Error::other(format!("replay failed: {msg}")),
-    })?;
-    #[cfg(feature = "debug-server")]
-    if let Some(writable) = debug {
-        return debug::serve(cluster, writable);
+    let mut cluster =
+        Cluster::start(peers, store, every.unwrap_or(0), interval).map_err(|e| match e {
+            Error::Fatal(e) => e,
+            Error::Rejected(msg) => io::Error::other(format!("replay failed: {msg}")),
+        })?;
+    if debug.is_some() || !interval.is_zero() {
+        return serve(cluster, debug);
     }
     let mut session = Session::default();
     let mut input = io::stdin().lock();
@@ -107,6 +152,80 @@ fn run() -> io::Result<()> {
     while read_command(&mut input, &mut line)? {
         let reply = respond(&mut cluster, &mut session, &line)?;
         write_reply(&mut output, &reply)?;
+    }
+    Ok(())
+}
+
+enum Event {
+    Input(io::Result<String>),
+    #[cfg(feature = "debug-server")]
+    Console(
+        String,
+        Session,
+        std::sync::mpsc::SyncSender<(Session, Value)>,
+    ),
+}
+
+// One serialized event loop for timers, stdin and the optional debugger.
+// There is no reader thread on the ordinary untimed stdin path.
+fn serve(mut cluster: Cluster, debug: Option<bool>) -> io::Result<()> {
+    let (send, events) = sync_channel(0);
+    #[cfg(feature = "debug-server")]
+    if let Some(writable) = debug {
+        debug::listen(send.clone(), writable)?;
+    }
+    #[cfg(not(feature = "debug-server"))]
+    let _ = debug;
+    std::thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            let mut line = String::new();
+            let command = read_command(&mut input, &mut line).map(|_| line);
+            let done = command.as_ref().map_or(true, String::is_empty);
+            if send.send(Event::Input(command)).is_err() || done {
+                break;
+            }
+        }
+    });
+    let mut host = Session::default();
+    let mut output = io::stdout().lock();
+    loop {
+        let event = match cluster.wait_time() {
+            // Check the deadline even when stdin is continuously ready.
+            Some(wait) if wait.is_zero() => {
+                cluster.checkpoint()?;
+                continue;
+            }
+            Some(wait) => match events.recv_timeout(wait) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match events.recv() {
+                Ok(event) => event,
+                Err(_) => break,
+            },
+        };
+        match event {
+            Event::Input(line) => {
+                let line = line?;
+                if line.is_empty() {
+                    break;
+                }
+                write_reply(&mut output, &respond(&mut cluster, &mut host, &line)?)?;
+            }
+            #[cfg(feature = "debug-server")]
+            Event::Console(line, mut session, reply) => {
+                let value = debug::command(
+                    &mut cluster,
+                    &host,
+                    &mut session,
+                    line.trim(),
+                    debug.unwrap(),
+                )?;
+                let _ = reply.send((session, value));
+            }
+        }
     }
     Ok(())
 }

@@ -103,7 +103,7 @@ def run():
             assert bad.wait(timeout=5) != 0
         with terminal(info) as client:
             assert request(client, "?A(t)")["rows"] == [{"t": 0}, {"t": 1}]
-            for cmd in ["-A(0)", "begin", "checkpoint", "subscribe []", batch]:
+            for cmd in ["-A(0)", "begin", "checkpoint", "halt", "restore", "resume", "subscribe []", batch]:
                 assert "read-only" in request(client, cmd)["error"]
             with connect(info) as extra:
                 assert extra.wait(timeout=5) != 0
@@ -134,6 +134,17 @@ def run():
             with terminal(info) as fresh:
                 assert "error" in request(fresh, "commit")
                 assert request(fresh, "?Visible(0,3)")["rows"] == []
+                assert request(fresh, "begin")["ok"]
+                assert request(fresh, "Player(0,4)")["ok"]
+                assert request(host, "halt")["halted"]
+                assert not request(host, "resume")["halted"]
+                assert "invalidated" in request(fresh, "commit")["error"]
+                assert request(host, "-Player(0,1)")["epoch"] == 5
+                assert request(fresh, "halt")["halted"]
+                assert "error" in request(host, "Player(1,5)")
+                assert request(fresh, "restore 4")["restored"] == 4
+                assert request(host, "?Visible(0,1)")["rows"] == [{}]
+                assert not request(fresh, "resume")["halted"]
             assert request(host, "-Player(0,1)")["epoch"] == 5
         with start("--debug", "--state", state) as (host, info):
             if sys.platform == "linux":

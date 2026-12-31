@@ -130,6 +130,10 @@ impl Store {
         self.dir.join(format!("batch-{epoch}"))
     }
 
+    pub fn snapshot(&self) -> u64 {
+        self.head.snapshot
+    }
+
     pub fn epoch(&self) -> u64 {
         self.head.epoch
     }

@@ -252,3 +252,40 @@ fn failed_publication_cannot_leak_a_partial_commit() {
     fs::write(path.join("batch-1"), b"damaged").unwrap();
     rejects_start(path, 2);
 }
+
+#[test]
+fn second_shard_checkpoint_failure_preserves_last_generation_and_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut c = Client::start(Some(path), 2);
+    assert_eq!(
+        c.call(r#"{"epoch":1,"changes":["A(0)","A(1)"]}"#)["epoch"],
+        1
+    );
+    assert_eq!(c.call("checkpoint")["checkpoint"], 1);
+    let update = r#"{"epoch":2,"changes":["-A(0)","A(3)"]}"#;
+    let delta = c.call(update);
+    let head = fs::read(path.join("CURRENT")).unwrap();
+    // Let shard zero install its snapshot, then force the next rename to fail.
+    fs::create_dir(path.join("snapshot-2-1.mud")).unwrap();
+    c.write("checkpoint");
+    assert!(!c.child.wait().unwrap().success());
+    assert!(path.join("snapshot-2-0.mud").is_file());
+    assert_eq!(fs::read(path.join("CURRENT")).unwrap(), head);
+
+    let mut restored = Client::start(Some(path), 2);
+    assert_eq!(restored.call("status")["checkpoint_epoch"], 1);
+    assert_eq!(restored.call(update), delta);
+    assert_eq!(restored.call("?A(x)")["rows"], json!([{"x":1},{"x":3}]));
+}
+
+#[cfg(not(feature = "debug-server"))]
+#[test]
+fn standard_build_rejects_both_console_modes() {
+    for flag in ["--debug", "--debug-write"] {
+        let output = binary().arg(flag).output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("token"));
+    }
+}

@@ -40,6 +40,11 @@ pub struct Cluster {
     schema: Schema,
     store: Option<Store>,
     last: Option<Record>,
+}
+
+// Staging is private to each input. Every read goes to the committed workers.
+#[derive(Default)]
+pub struct Session {
     pending: Option<Vec<String>>,
     size: usize,
 }
@@ -57,6 +62,12 @@ fn replies(responses: Vec<Reply>) -> Result<Vec<Value>> {
     Ok(responses
         .into_iter()
         .collect::<std::result::Result<_, _>>()?)
+}
+
+impl Session {
+    pub fn in_transaction(&self) -> bool {
+        self.pending.is_some()
+    }
 }
 
 impl Cluster {
@@ -92,8 +103,6 @@ impl Cluster {
             schema,
             store,
             last,
-            pending: None,
-            size: 0,
         })
     }
 
@@ -154,7 +163,7 @@ impl Cluster {
         Ok(result)
     }
 
-    fn catalog(&mut self, prefix: &str, status: bool) -> Result<Value> {
+    fn catalog(&mut self, prefix: &str, status: Option<&Session>) -> Result<Value> {
         let mut tables = BTreeMap::new();
         let mut shards = Vec::new();
         for (id, response) in replies(round(&mut self.peers, &Request::Tables)?)?
@@ -172,9 +181,10 @@ impl Cluster {
             }
             shards.push(json!({"shard":id, "rows":total}));
         }
-        if status {
+        if let Some(session) = status {
             return Ok(json!({"epoch":self.epoch(), "shards":shards,
-                "persistent":self.store.is_some(), "in_transaction":self.pending.is_some()}));
+                "persistent":self.store.is_some(), "in_transaction":session.in_transaction(),
+                "checkpoint_epoch":self.store.as_ref().map(Store::snapshot)}));
         }
         let catalog: Vec<_> = tables
             .into_iter()
@@ -183,26 +193,26 @@ impl Cluster {
         Ok(json!({"tables":catalog}))
     }
 
-    pub fn execute(&mut self, line: &str) -> Result<Value> {
-        let result = self.command(line.trim());
+    pub fn execute(&mut self, session: &mut Session, line: &str) -> Result<Value> {
+        let result = self.command(session, line.trim());
         if result.is_err() {
-            self.pending = None;
+            session.pending = None;
         }
         result
     }
 
-    fn command(&mut self, line: &str) -> Result<Value> {
+    fn command(&mut self, session: &mut Session, line: &str) -> Result<Value> {
         let ok = json!({"ok":true});
         if line == "begin" {
-            if self.pending.is_some() {
+            if session.pending.is_some() {
                 return Err("already in transaction".to_owned().into());
             }
-            self.size = 0;
-            self.pending = Some(Vec::new());
+            session.size = 0;
+            session.pending = Some(Vec::new());
             return Ok(ok);
         }
         if matches!(line, "commit" | "rollback") {
-            let batch = self.pending.take().ok_or("no transaction".to_string())?;
+            let batch = session.pending.take().ok_or("no transaction".to_string())?;
             return if line == "rollback" {
                 Ok(ok)
             } else {
@@ -213,11 +223,11 @@ impl Cluster {
             return self.query(query);
         }
         if line == "status" {
-            return self.catalog("", true);
+            return self.catalog("", Some(session));
         }
         let (verb, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         if verb == "tables" {
-            return self.catalog(arg.trim(), false);
+            return self.catalog(arg.trim(), None);
         }
         if verb == "rules" {
             self.peers[0].send(&Request::Rules)?;
@@ -229,7 +239,7 @@ impl Cluster {
             return Ok(value);
         }
         if line.starts_with('{') || matches!(verb, "checkpoint" | "subscribe") {
-            if self.pending.is_some() {
+            if session.pending.is_some() {
                 return Err("finish the open transaction first".to_owned().into());
             }
             if line.starts_with('{') {
@@ -254,9 +264,9 @@ impl Cluster {
                 .checkpoint(&mut self.peers)?;
             return Ok(json!({"checkpoint":self.epoch(), "ok":true}));
         }
-        if let Some(batch) = &mut self.pending {
-            self.size += line.len() + 1;
-            if self.size > MAX_INPUT {
+        if let Some(batch) = &mut session.pending {
+            session.size += line.len() + 1;
+            if session.size > MAX_INPUT {
                 return Err("batch exceeds 8 MiB".to_owned().into());
             }
             batch.push(line.into());

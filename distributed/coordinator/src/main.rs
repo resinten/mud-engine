@@ -1,12 +1,14 @@
 mod cluster;
+#[cfg(feature = "debug-server")]
+mod debug;
 mod peer;
 mod placement;
 mod store;
 
-use cluster::{Cluster, Error};
+use cluster::{Cluster, Error, Session};
 use mud_cluster_protocol::MAX_INPUT;
 use peer::Peer;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use store::Store;
@@ -34,11 +36,19 @@ fn run() -> io::Result<()> {
     let mut count = None;
     let mut hosts = Vec::new();
     let mut path = None;
+    #[cfg(feature = "debug-server")]
+    let mut debug = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!("{HELP}");
+                #[cfg(feature = "debug-server")]
+                println!("Development only: --debug for inspection or --debug-write for live edits.\nConnect with mud --connect PORT --pretty using the token on stderr.");
                 return Ok(());
+            }
+            #[cfg(feature = "debug-server")]
+            "--debug" | "--debug-write" if debug.is_none() => {
+                debug = Some(arg == "--debug-write");
             }
             "--workers" if count.is_none() && hosts.is_empty() => {
                 count = Some(
@@ -72,31 +82,42 @@ fn run() -> io::Result<()> {
         Error::Fatal(e) => e,
         Error::Rejected(msg) => io::Error::other(format!("replay failed: {msg}")),
     })?;
+    #[cfg(feature = "debug-server")]
+    if let Some(writable) = debug {
+        return debug::serve(cluster, writable);
+    }
+    let mut session = Session::default();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut line = String::new();
-    loop {
-        line.clear();
-        if (&mut input)
-            .take(MAX_INPUT as u64 + 1)
-            .read_line(&mut line)?
-            == 0
-        {
-            break;
-        }
-        if line.len() > MAX_INPUT {
-            return Err(io::Error::other("line exceeds 8 MiB"));
-        }
-        let response = match cluster.execute(&line) {
-            Ok(value) => value,
-            Err(Error::Rejected(msg)) => json!({"error": msg}),
-            Err(Error::Fatal(e)) => return Err(e),
-        };
-        serde_json::to_writer(&mut output, &response)?;
-        writeln!(output)?;
-        output.flush()?;
+    while read_command(&mut input, &mut line)? {
+        let reply = respond(&mut cluster, &mut session, &line)?;
+        write_reply(&mut output, &reply)?;
     }
     Ok(())
+}
+
+fn read_command(input: &mut impl BufRead, line: &mut String) -> io::Result<bool> {
+    line.clear();
+    input.take(MAX_INPUT as u64 + 1).read_line(line)?;
+    if line.len() > MAX_INPUT {
+        return Err(io::Error::other("line exceeds 8 MiB"));
+    }
+    Ok(!line.is_empty())
+}
+
+fn respond(cluster: &mut Cluster, session: &mut Session, line: &str) -> io::Result<Value> {
+    match cluster.execute(session, line) {
+        Ok(value) => Ok(value),
+        Err(Error::Rejected(msg)) => Ok(json!({"error": msg})),
+        Err(Error::Fatal(e)) => Err(e),
+    }
+}
+
+fn write_reply(mut output: impl Write, response: &Value) -> io::Result<()> {
+    serde_json::to_writer(&mut output, response)?;
+    writeln!(output)?;
+    output.flush()
 }
 
 fn main() {

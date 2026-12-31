@@ -40,7 +40,7 @@ Put the tenant, zone or other ownership key **first in every predicate**. Choose
 | `begin`, `commit`, `rollback` | Buffer one transaction, publish its net delta or discard it. Validation runs at commit. Reads see the previous committed state. |
 | `?Player(0,name)` | Read the current rows. |
 | `tables`, `rules Can` | List tables with global counts or rules, optionally by prefix. |
-| `status` | Show the last committed epoch, transaction and persistence flags, and row counts by shard. |
+| `status` | Show the committed epoch, checkpoint epoch, transaction and persistence flags, and row counts by shard. |
 | `subscribe ["CanTake"]`, `subscribe []`, `subscribe *` | Emit changes for specific tables, none or all. All views remain queryable. Defaults to all on each new session. |
 | `checkpoint` | Save a coordinated snapshot when running with `--state DIR`. |
 
@@ -56,6 +56,40 @@ For repeatable ingestion, send JSON batches starting at epoch 1 on fresh state. 
 
 The last two requests return the same removal. Only an exact retry of the most recent epoch and ordered change strings returns its saved response. Gaps, older epochs and conflicting retries are rejected. Persist the source position and use the epoch to deduplicate output at the sink. A successful commit in MUD alone cannot guarantee exactly-once delivery to another system.
 
+## Attach a live console
+
+The standard build excludes the debug listener. Download the **mud-cluster-development-only** archive for your platform to get a development coordinator and the regular `mud` client. Even this build opens no listener until you pass a debug flag. Workers never listen.
+
+Start the coordinator in one terminal. Leave its stdin open for your application or interactive commands.
+
+```sh
+./mud-cluster --state ./stream-state --debug
+```
+
+The coordinator prints one JSON line on **stderr** with the assigned port, a fresh 32-digit hex token and the write permission. Keep that line private. JSON replies for your producer continue on stdout. In a second terminal, replace 49152 with the printed port and paste the token at the prompt.
+
+```sh
+./mud --connect 49152 --pretty
+```
+
+The stock client displays “Attached to game”. You are connected to the coordinator and can inspect all shards. Try `status`, `tables`, `rules Can` or `?Player(zone,name)`. Type `:quit` to detach. For scripts, use `mud --connect PORT --json` with `MUD_DEBUG_TOKEN` set privately.
+
+- **`--debug`** allows inspection only. Choose it when an application owns the sequence of numbered batches.
+- **`--debug-write`** also allows fact and rule edits, transactions and `checkpoint`. Every console commit advances the shared epoch and replaces the previous retry record. Pause or coordinate numbered producers before editing. Only the console receives its commit response. The producer's subscription filter applies to the delta. Queries can still inspect every view.
+- Stdin and the console stage separate batches. Reads see committed data. An open stdin transaction blocks console edits. Disconnecting drops uncommitted console changes. A command already submitted may finish after disconnect. Only stdin can change subscriptions or send numbered batches.
+- One authenticated client can connect at a time, on 127.0.0.1 only. For a remote coordinator, tunnel the port over SSH, for example `ssh -N -L 127.0.0.1:49152:127.0.0.1:49152 user@coordinator`, then connect locally. The console protocol by itself is unencrypted. Use trusted development environments and keep stderr out of shared logs.
+- The client accepts commands up to 64 KiB and times out after ten seconds without response data. Long queries and checkpoints block the coordinator. If the client disconnects, reconnect and inspect `status` before retrying. For long checkpoints use stdin.
+
+To build and test the development tools from the repository root, run
+
+```sh
+cargo build --release --locked --bin mud
+cargo build --release --locked --manifest-path distributed/Cargo.toml --features debug-server
+python3 distributed/debug_smoke.py
+```
+
+The binaries are `target/release/mud` and `distributed/target/release/mud-cluster`. The development build uses the same output path as the standard cluster build.
+
 ## Multi-machine execution and recovery
 
 ```sh
@@ -67,7 +101,16 @@ Use 1–256 local workers or repeat `--ssh` once per remote worker. Install the 
 
 Use a dedicated private directory on a durable local filesystem for `--state`. One coordinator holds an exclusive lock. It stages mutations on all affected workers before committing. Only the coordinator can observe workers. It serializes requests and publishes the checksummed journal entry and updated `CURRENT` before sending a successful reply. On transport, publication or commit failure it stops. A lost response may represent a committed batch. Restart with the same directory and worker count, then resend the last numbered request.
 
-`checkpoint` streams each native snapshot to the coordinator and switches the manifest after every shard has been saved. Restart verifies the selected snapshots, loads them into fresh workers and replays the committed journal suffix. The latest response survives checkpoint cleanup. Checkpoint periodically to bound journal growth. Allow disk for the journal, old and new snapshots on the coordinator, and temporary space for one local shard on each worker. Unix builds sync directory changes. Windows power-loss durability depends on filesystem behavior.
+### When to checkpoint
+
+Snapshots are **manual and synchronous**. There is no timer or automatic snapshot on exit. With `--state DIR`, every acknowledged mutation is already journaled. Send `checkpoint` between transactions to limit disk use and restart work. A driver can trigger it after a chosen number of successful commits. Use `status` to compare `epoch` with `checkpoint_epoch` (null without persistence, zero before the first snapshot).
+
+1. The coordinator pauses command processing at the latest committed epoch. Repeating a checkpoint at that epoch is a no-op.
+2. Each worker in turn saves its complete local state. The coordinator streams, syncs and checksums each shard file. All workers stay at the same epoch throughout.
+3. After every shard succeeds, the coordinator atomically replaces `CURRENT`, then reclaims old snapshots and journal entries. It keeps the latest batch and response for retries. A success reply looks like `{"checkpoint":42,"ok":true}`.
+4. If a worker or disk operation fails before publication, restart uses the previous manifest and ignores incomplete files. Recovery verifies the selected snapshots and replays committed batches through the latest published epoch. External source offsets and sink acknowledgements remain the application's responsibility.
+
+Allow disk for the journal, old and new snapshots on the coordinator, and temporary space for one local shard on each worker. Unix builds sync directory changes. Windows power-loss durability depends on filesystem behavior.
 
 ## Scope of this first version
 

@@ -59,3 +59,20 @@ jobs:
           name: mud-cluster-${{ matrix.platform }}
           path: mud-cluster-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
+      - name: Build and test the development console against the stock client
+        run: |
+          cargo build --locked --release --manifest-path distributed/Cargo.toml --features debug-server
+          python distributed/debug_smoke.py
+          mkdir development
+          cp distributed/target/release/${{ matrix.exe }} distributed/{demo.mud,README.md} development/
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp target/release/mud.exe development/
+          else
+            cp target/release/mud development/
+          fi
+          tar -czf mud-cluster-development-only-${{ matrix.platform }}.tar.gz -C development .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mud-cluster-development-only-${{ matrix.platform }}
+          path: mud-cluster-development-only-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error

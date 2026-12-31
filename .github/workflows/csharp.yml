@@ -1,0 +1,94 @@
+name: CSharp binding
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            rid: linux-x64
+            lib: libmud.so
+          - os: windows-latest
+            rid: win-x64
+            lib: mud.dll
+          - os: macos-15
+            rid: osx-arm64
+            lib: libmud.dylib
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build the shipping native library and local NuGet package
+        run: |
+          cargo build --locked --release --lib --no-default-features
+          native=csharp/artifacts/runtimes/${{ matrix.rid }}/native
+          mkdir -p "$native" bundle
+          cp target/release/${{ matrix.lib }} "$native/"
+          dotnet pack csharp/src -c Release -o csharp/artifacts
+          cp csharp/src/bin/Release/netstandard2.1/Resinten.Mud.dll "$native"/* csharp/README.md bundle/
+      - name: Test a consumer using only the packaged runtime asset
+        run: |
+          dotnet restore csharp/tests --source "$PWD/csharp/artifacts" -p:TestPackage=0.1.0-preview.1
+          dotnet run --project csharp/tests -c Release --no-restore -p:TestPackage=0.1.0-preview.1
+      - name: Exercise the package in a Native AOT executable
+        if: runner.os == 'Linux'
+        run: |
+          dotnet publish csharp/tests -c Release -r linux-x64 -p:TestPackage=0.1.0-preview.1 -p:PublishAot=true \
+            --source "$PWD/csharp/artifacts" --source https://api.nuget.org/v3/index.json -o aot
+          ./aot/Checks
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Linux'
+        with:
+          python-version: '3.12'
+      - name: Exchange checkpoints with Python
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install .
+          python csharp/tests/interop.py ./aot/Checks
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mud-csharp-${{ matrix.rid }}
+          path: bundle/
+          if-no-files-found: error
+
+  pack:
+    needs: test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mud-csharp-*
+          path: bundles
+      - name: Assemble one NuGet package for all tested platforms
+        run: |
+          stage() {
+            mkdir -p "csharp/artifacts/runtimes/$1/native"
+            cp "bundles/mud-csharp-$1/$2" "csharp/artifacts/runtimes/$1/native/"
+          }
+          stage linux-x64 libmud.so
+          stage win-x64 mud.dll
+          stage osx-arm64 libmud.dylib
+          dotnet pack csharp/src -c Release -o csharp/artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Resinten.Mud-NuGet
+          path: csharp/artifacts/*.nupkg
+          if-no-files-found: error

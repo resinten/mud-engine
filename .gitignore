@@ -1,4 +1,7 @@
 /target/
+/examples/love/*.so
+/examples/love/*.dll
+/examples/love/*.dylib
 /dist/
 /godot/.godot/
 /godot/addons/mud/bin/

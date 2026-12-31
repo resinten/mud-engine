@@ -1,0 +1,36 @@
+name: Lua bindings
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Lua development headers and LÖVE
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.4 liblua5.4-dev luajit libluajit-5.1-dev love pkg-config
+      - name: Test both relocated packages and exchange checkpoints
+        run: bash lua/build.sh
+      - name: Test the bundled LÖVE example
+        run: bash lua/test-love.sh
+      - name: Validate 102,400 facts, bulk reads, joins and updates
+        run: |
+          for runtime in lua5.4 luajit; do
+            LUA_CPATH="./target/lua/$runtime/?.so" "$runtime" lua/bench.lua
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mud-lua54-linux-x64
+          path: target/lua/lua5.4/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mud-luajit-linux-x64
+          path: target/lua/luajit/
+          if-no-files-found: error

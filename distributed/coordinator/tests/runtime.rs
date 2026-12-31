@@ -289,3 +289,28 @@ fn standard_build_rejects_both_console_modes() {
         assert!(!String::from_utf8_lossy(&output.stderr).contains("token"));
     }
 }
+
+#[test]
+fn invalid_adapter_settings_do_not_create_local_state() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["--state-adapter", "missing"],
+        vec!["--state", "missing://bucket/world"],
+        vec!["--state", "s3:/wrong"],
+        vec![
+            "--state",
+            "world",
+            "--state-adapter",
+            "no-such-mud-state-adapter",
+        ],
+    ] {
+        let output = binary()
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}

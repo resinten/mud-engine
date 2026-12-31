@@ -71,10 +71,10 @@ impl Session {
 }
 
 impl Cluster {
-    pub fn start(mut peers: Vec<Peer>, store: Option<Store>) -> Result<Self> {
+    pub fn start(mut peers: Vec<Peer>, mut store: Option<Store>) -> Result<Self> {
         let mut schema = Schema::new();
         let mut last = None;
-        if let Some(disk) = &store {
+        if let Some(disk) = &mut store {
             let snapshot = disk.restore(&mut peers)?;
             if snapshot != 0 {
                 for response in replies(round(&mut peers, &Request::Tables)?)? {
@@ -92,10 +92,13 @@ impl Cluster {
             for previous in snapshot..disk.epoch() {
                 let record = disk.read_batch(previous + 1)?;
                 apply(&mut peers, &mut schema, &record.changes)?;
+                if record.epoch == disk.epoch() {
+                    last = Some(record);
+                }
             }
             replies(round(&mut peers, &Request::Subscribe(None))?)?;
-            if disk.epoch() > 0 {
-                last = Some(disk.read_batch(disk.epoch())?);
+            if snapshot != 0 && snapshot == disk.epoch() {
+                last = Some(disk.read_batch(snapshot)?);
             }
         }
         Ok(Self {

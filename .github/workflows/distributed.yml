@@ -45,10 +45,16 @@ jobs:
       - name: Replay the example stream
         if: runner.os == 'Linux'
         run: python distributed/examples/stream.py
+      - name: Test the optional S3 adapter against a local emulator
+        run: |
+          python -m pip wheel --no-deps ./distributed/adapters/s3 -w adapter
+          python -m pip install adapter/*.whl 'moto[s3]>=5.2.7,<6' 'flask>=3,<4' flask-cors
+          python distributed/s3_smoke.py
       - name: Package the optional executable separately
         run: |
           mkdir package
           cp distributed/target/release/${{ matrix.exe }} distributed/{demo.mud,README.md} package/
+          cp distributed/STATE.md adapter/*.whl package/
           cd package
           ./${{ matrix.exe }} < demo.mud > ../demo.jsonl
           grep -q '"name":"tom"' ../demo.jsonl
@@ -65,6 +71,7 @@ jobs:
           python distributed/debug_smoke.py
           mkdir development
           cp distributed/target/release/${{ matrix.exe }} distributed/{demo.mud,README.md} development/
+          cp distributed/STATE.md adapter/*.whl development/
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp target/release/mud.exe development/
           else

@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mud-state-s3"
+version = "0.1.0"
+description = "S3 checkpoint and journal adapter for mud-cluster"
+requires-python = ">=3.10"
+dependencies = ["boto3>=1.38,<2"]
+
+[project.scripts]
+mud-state-s3 = "mud_state_s3:main"
+
+[tool.setuptools]
+py-modules = ["mud_state_s3"]

@@ -8,6 +8,9 @@ include = ["src/**", "benches/**", "Cargo.toml", "README.md"]
 crate-type=["rlib","cdylib","staticlib"]
 
 [dependencies]
+indexmap = "2"
+foldhash = "0.1.5"
+smallvec = { version = "1.15", features = ["union"] }
 rayon = "1.11"
 serde_json="1"
 crc32fast = "1"
@@ -42,3 +45,25 @@ optional = true
 name = "mud"
 path = "src/main.rs"
 required-features = ["cli"]
+
+[[bench]]
+name = "rows"
+harness = false
+
+[[bench]]
+name = "hashing"
+harness = false
+
+[[bench]]
+name = "rule_plans"
+harness = false
+
+[[bench]]
+name = "dictionary"
+harness = false
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }

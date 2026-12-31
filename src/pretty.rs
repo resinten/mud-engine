@@ -58,7 +58,7 @@ impl Console {
                 } else {
                     "Connected to game · checkpoint commands disabled"
                 },
-                "begin   commit   rollback   tables Can   rules Can",
+                "begin   commit   rollback   tables Can   rules Can   compact",
                 "↑ ↓ history   Home End edit   PgUp PgDn scroll   :clear   Ctrl+C quit",
             ] {
                 self.push(MUTED, s)
@@ -133,6 +133,12 @@ impl Console {
         }
         if let Some(op) = v["checkpoint"].as_str() {
             summary.push(format!("{op} OK  {}", v["path"]));
+        }
+        if let Some(n) = v["reclaimed"].as_u64() {
+            summary.push(format!(
+                "reclaimed {n} symbols · {} remaining",
+                v["symbols_after"]
+            ));
         }
         if summary.is_empty() {
             summary.push("OK".into())

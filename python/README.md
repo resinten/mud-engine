@@ -72,6 +72,11 @@ engine.subscribe_all()
   and floats are rejected. Use `("Flag",)` for zero fields. The entire batch
   is atomic. Duplicate rows collapse and removals run first, so a row in
   both lists ends up present. Finish any manual transaction first.
+* Use `apply(["+A(1)", "-A(1)"])` for an ordered command stream. The last
+  command for each fact determines its assertion. A rule can still derive
+  the row. When moving a grant from ownership to sharing, send the old and
+  new facts together in one `apply_facts` or `apply` call. Eligible views
+  automatically combine gains and losses within that commit.
 * `contains(table, *values)` checks a complete committed row in the hash set.
   An unknown table returns `False`. A wrong field count on a known table
   raises `EngineError`. For patterns, `exists` uses direct membership for
@@ -96,6 +101,152 @@ engine.subscribe_all()
 
 Run `python python/benchmarks/tenant.py` from the repository root using
 each installed wheel to compare commit and lookup timings.
+
+## Bulk lookups
+
+Use a single call for a batch of probes against one committed table or
+derived view. Both methods accept iterables of tuples and preserve the
+order of the inputs, including duplicates and misses.
+
+```python
+from resinten_mud import Engine
+
+engine = Engine()
+engine.create_index("Watch", [0, 1])
+engine.execute("Out(x,y) :- Watch(x,y,_)")
+engine.apply_facts(add=[
+    ("Watch", "x", "y", "out2"),
+    ("Watch", "x", "y", "out1"),
+    ("Watch", "b", "c", "out3"),
+])
+
+keys = [("x", "y"), ("z", "a"), ("b", "c")]
+assert engine.contains_many("Out", keys) == [True, False, True]
+assert engine.query_many("Watch", [(x, y, None) for x, y in keys]) == [
+    [("out1",), ("out2",)], [], [("out3",)]
+]
+assert engine.query_many("Watch", [(None, "c", None)]) == [[("b", "out3")]]
+```
+
+* `contains_many(table, rows)` probes the row hash set. Supply a string or
+  signed 64-bit integer for every column.
+* `query_many(table, patterns)` returns one list of matching tuples per
+  pattern. Each `None` selects an independent output column, in left-to-right
+  order. Patterns in a batch may select different columns. A fully bound
+  hit returns `[()]` for that pattern. Every miss returns `[]`. Matches are
+  sorted by the canonical literal spellings of the projected values.
+* An unknown table produces misses. Incorrect arity on a known table raises
+  `EngineError`. Reads during a transaction see the last committed state.
+* The engine uses available single-column and composite indexes on bound
+  values. All-`None` patterns read the full table. Results are materialized
+  in memory, so split very large batches if each pattern has many matches.
+
+Both methods borrow text from the input tuples and release the GIL while
+Rust runs the batch. To compare against individual calls run
+`python python/benchmarks/bulk.py`.
+
+## Prepared queries
+
+Use a prepared query for a repeated lookup or join with changing inputs.
+Use a materialized view if the engine should maintain results at commit
+time or send you changes through subscriptions.
+
+```python
+from resinten_mud import Engine
+
+engine = Engine()
+plan = engine.prepare("Watch(t,x,tag), Allowed(t,tag)", ["t", "x"])
+engine.create_index("Watch", [0, 1])
+engine.apply_facts([
+    ("Watch", "a", "door", "open"),
+    ("Watch", "a", "door", "lock"),
+    ("Allowed", "a", "open"),
+])
+
+assert plan.parameters == ["t", "x"]
+assert plan.columns == ["tag"]
+assert plan.query("a", "door") == [("open",)]
+assert plan.query_many([("a", "door"), ("a", "window")]) == [[("open",)], []]
+```
+
+- Name input variables in the order you will pass their values. Each name
+  must appear in the query and may only be listed once. Pass strings or
+  signed 64-bit integers directly, including text containing quotes.
+  `None` and booleans are invalid. With no inputs, use `plan.query()`.
+- Other named variables are returned in lexical name order. Use
+  `plan.columns` to interpret each tuple. Repeated variables enforce
+  equality. Each `_` ignores a column independently. Results are distinct
+  and sorted by canonical literal spelling. With no output variables,
+  a successful match returns `[()]` and a miss returns `[]`.
+- `plan.query_many(rows)` accepts an iterable of parameter tuples in one
+  Python call. Duplicate inputs and empty result groups keep their places.
+  Split large batches if the results may be large.
+- A Python plan keeps its engine alive. It reads the latest committed
+  state, including new facts, rules and indexes. Missing tables and values
+  give empty results. After a checkpoint load, the plan uses the replacement
+  data. An incompatible table arity raises `EngineError` until a compatible
+  world is loaded. Plans are local handles and are omitted from checkpoints.
+
+Run `python python/benchmarks/prepared.py` to compare preparation, text
+queries, single prepared calls and batches.
+
+## Dictionary compaction
+
+Call `engine.compact()` between transactions if your application repeatedly
+adds and deletes many distinct IDs or other values. Schedule it during a
+pause. Compaction is synchronous and releases the GIL while Rust works.
+Keep the engine available exclusively to this call until it returns.
+
+```python
+from resinten_mud import Engine
+
+engine = Engine()
+engine.apply_facts(add=[("Player", "visitor"), ("Player", "tom")])
+engine.apply_facts(remove=[("Player", "visitor")])
+assert engine.compact() == {"symbols_before": 2, "symbols_after": 1, "reclaimed": 1}
+assert engine.contains("Player", "tom")
+```
+
+Counts refer to distinct typed values in the internal dictionary. The
+engine keeps every value referenced by visible facts, derived rows or
+installed rules. It rebuilds affected indexes when IDs move. Prepared
+queries stay valid. There is no checkpoint write or commit delta. The
+allocator may reuse freed memory within the process. A direct call during
+a transaction raises `EngineError` and leaves that transaction open.
+
+## Commit profiling
+
+```python
+from resinten_mud import Engine
+
+world = Engine()
+world.execute("Out(t, x) :- Request(t, x), Watch(t, x, _)")
+keys = [(t, x) for t in range(16) for x in range(16)]
+world.apply_facts(add=[("Watch", t, x, 0) for t, x in keys])
+
+world.set_profiling(True)
+delta = world.apply_facts(add=[("Request", t, x) for t, x in keys])
+p = world.last_profile()
+print(p["candidate_rows"], p["index_suggestions"])
+world.set_profiling(False)
+```
+
+This example visits 4,096 candidates. Adding
+`world.create_index("Watch", [0, 1])` before the requests reduces that to
+256. Suggestions are advisory and can increase memory and write costs.
+
+Profiling defaults to off. Check `world.profiling` and change it between
+transactions. `last_profile()` returns a fresh dictionary for the latest
+successful commit or `None`. A rollback, failed batch or query leaves it
+unchanged. `reset_profile()` clears it while keeping profiling enabled.
+Disabling or successfully loading a checkpoint also clears it.
+
+The [Rust field reference](../README.md#reading-a-profile)
+describes the shared counters and timings. Python adds `python_input_ns`
+for extracting structured tuples in `apply_facts` (zero for text calls)
+and `python_output_ns` for building the Python delta. These timings and
+`staging_ns` are separate from `commit_ns`. Time the whole call with
+`perf_counter_ns()` to include binding overhead and report construction.
 
 ## Experimental commit threads
 

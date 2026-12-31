@@ -7,9 +7,10 @@ mod debug;
 pub use checkpoint::CheckpointFormat;
 mod facts;
 use facts::{Dictionary, Id, Row, Settings};
-pub use facts::{Fact, Scalar};
+pub use facts::{Fact, Scalar, ScalarRef};
 mod ivm;
 use ivm::{Batch, Store};
+pub use ivm::{Compaction, PreparedQuery};
 mod ffi;
 type Result<T> = std::result::Result<T, String>;
 
@@ -130,6 +131,8 @@ pub struct Engine {
     live: Store,
     settings: Settings,
     batch: Option<Batch>,
+    profiling: bool,
+    profile: Option<Value>,
     #[cfg(feature = "debug-server")]
     debugger: Option<debug::Server>,
 }
@@ -184,6 +187,14 @@ impl Engine {
         let ok = json!({"ok":true});
         let (cmd, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         match line {
+            "compact" => {
+                let report = self.compact()?;
+                return Ok(json!({
+                    "symbols_before": report.symbols_before,
+                    "symbols_after": report.symbols_after,
+                    "reclaimed": report.reclaimed(),
+                }));
+            }
             "begin" => {
                 if self.batch.is_some() {
                     return Err("already in transaction".into());
@@ -196,7 +207,7 @@ impl Engine {
                 if line == "rollback" {
                     return Ok(ok);
                 }
-                return Ok(self.live.commit(batch, &self.settings));
+                return Ok(self.commit(batch));
             }
             _ => {}
         }
@@ -231,11 +242,15 @@ impl Engine {
             let body = self.live.query_body(q)?;
             return Ok(json!({"rows":self.live.join(&body)}));
         }
+        let start = self.profiling.then(std::time::Instant::now);
         let delete = line.starts_with('-');
         let (head, body) = parse_statement(line.strip_prefix(['+', '-']).unwrap_or(line))?;
         let automatic = self.batch.is_none();
         let batch = self.batch.get_or_insert_with(Batch::default);
         batch.stage(&self.live, &self.settings, head, body, !delete)?;
+        if let Some(start) = start {
+            batch.staging_ns += start.elapsed().as_nanos() as u64;
+        }
         if automatic {
             self.command("commit")
         } else {

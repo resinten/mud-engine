@@ -206,3 +206,518 @@ Try two for expensive joins if wall time is the priority. Compare adds and
 removals separately with the subscriptions used in production. A large
 transaction alone does not predict a win. These are synthetic runs and
 the worker threshold of 128 is experimental.
+
+## Rule dependency indexes
+
+Run the [dispatch benchmark](python/benchmarks/dispatch.py) from this
+branch with each installed wheel. The same script works on main at
+`681eaa6` and on `perf/rule-dispatch`.
+
+```sh
+python python/benchmarks/dispatch.py --rules 4 64 512 --batch 512 --repeats 9
+```
+
+Each sample commits 512 additions to `Active`, then commits their
+retractions. Four rules each derive one row per input. Extra rules read
+an unrelated table, except in the final control where they read `Active`
+and join with an empty filter. That keeps the number of output rows
+constant. All rows are maintained, with subscriptions empty. Staging and
+result checks are outside the timer. The driver skips a warm-up pair.
+
+Local Linux x86-64, CPython 3.12, one thread, release wheels 0.1.2.dev2
+and 0.1.2.dev4. Times are medians of five runs' median add-plus-retract
+times. Each run has nine measured pairs per configuration.
+
+| Rules | Rules reading Active | Main (ms) | Indexed dispatch (ms) | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 4 | 4.84 | 3.69 | 1.31× |
+| 64 | 4 | 7.50 | 3.37 | 2.22× |
+| 512 | 4 | 33.65 | 4.59 | 7.33× |
+| 512 | 512 | 101.66 | 74.89 | 1.36× |
+
+The biggest gain came from skipping unrelated rules. Even in the final
+control, dispatch can skip work on derived tables and during rederivation.
+At 512 rules with four consumers, individual run medians ranged from
+26.37 to 37.51 ms on main and 3.87 to 6.59 ms on the branch. Smaller
+differences are sensitive to noise on the shared host. These synthetic
+timings exclude rule installation and removal. Removing a rule scans
+the affected tables' dependency lists.
+
+## Bulk reads from Python
+
+Run `python python/benchmarks/bulk.py --size 320 --batch 10000 --repeats 15`
+with the [bulk benchmark](python/benchmarks/bulk.py) and the branch wheel
+installed. The driver creates 102,400 `Watch` facts and 51,200 derived
+`Out` pairs. Half the tenant/entity combinations exist. Every individual
+tenant and entity is present, so misses exercise indexes too.
+
+The benchmark times 10,000 deterministic random probes. Membership uses
+the derived view. The lookup projects two columns of `Watch` using a
+composite index on the first two. Each hit returns two tuples. Both input
+tuples and Datalog queries are prepared before timing. The individual
+query baseline converts the returned dictionaries to equivalent tuples.
+The driver checks equality and alternates the order of the two methods.
+
+Local Linux x86-64, CPython 3.12, release wheel 0.1.2.dev3. Each entry
+is the median of three runs' median times on a shared machine.
+
+| Operation | Individual calls | One batch | Speedup |
+| --- | ---: | ---: | ---: |
+| Membership | 10.16 ms | 8.08 ms | 1.26× |
+| Two output columns | 50.40 ms | 14.46 ms | 3.48× |
+
+Membership already uses direct hash probes in both cases. Bulk queries
+also avoid parsing each query and building dictionaries. Returned data
+volume, key distribution and batch size will affect the savings.
+
+## Literal dispatch
+
+The engine automatically indexes rule body occurrences and heads by
+their literal positions and values. Each change probes one bucket per
+distinct set of literal positions. A pattern without constants is always
+considered. Repeated variables still require a binding check.
+
+Run the [benchmark](python/benchmarks/literals.py) using each release wheel.
+
+```sh
+python python/benchmarks/literals.py --rules 256 --kinds 1 16 256 --batch 512 --repeats 9
+```
+
+All 256 rules read the same table. Rule number `i` has the form
+`Out(x,i) :- Watch(x,k), Enabled(i)` with the numbers substituted as
+literals and `k = i % kinds`. One rule per kind has a matching enabled
+fact. This keeps the output at one row per input. As the number of kinds
+increases, fewer body occurrences match each change. The number of
+candidate heads for each removed output also drops from 256 to one with
+literal dispatch.
+
+Each sample times the commits for adding and removing 512 rows.
+Staging, setup, Python output and verification are excluded. The script
+checks the result count on every commit and the complete set of expected
+outputs after the warm-up addition. The following figures are medians
+of seven runs' median pair times on a shared Linux x86-64 host using
+CPython 3.12 and one thread. The baseline is the combined bulk lookup
+and dependency index commit `a7306a2` (0.1.2.dev5).
+
+| Kinds | Body candidates before → after | Baseline (ms) | Literal dispatch (ms) | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 256 → 256 | 28.60 | 30.04 | 0.95× |
+| 16 | 256 → 16 | 12.58 | 3.99 | 3.15× |
+| 256 | 256 → 1 | 12.05 | 2.13 | 5.67× |
+
+Candidate counts follow from the rule definitions. The benefit is largest
+when constants exclude many rules. When all constants match, the extra
+probe saves no body checks and the median was about 5% slower. Timing
+variation on this host was larger than that small difference.
+
+## Support counts
+
+Use the same script from this checkout with each installed wheel.
+
+```sh
+python python/benchmarks/supports.py --rows 4096 --batch 1024 --depth 6 --sources 1 2 8
+```
+
+Each source independently derives the same 4,096 Access rows. Six more
+views form a chain after Access. Only the last view is subscribed. Each
+sample removes 1,024 facts from the first source and then adds them back.
+With one source, the whole chain must change. With two or eight sources
+the last view must emit nothing. The script checks both deltas and the
+restored row count. Times include Python conversion and result delivery
+through `apply_facts`. Rule setup and initial population are excluded.
+
+These are median times in milliseconds from three interleaved runs of
+11 samples each (median of run medians after warmup) on a shared Linux
+x86-64 host with CPython 3.12, release wheels and one engine thread.
+The pair is timed across both commits. Main is `681eaa6`, dispatch is
+`670fa9a`, and counts is the combined build (0.1.2.dev7).
+
+| Sources | Main remove | Dispatch remove | Counts remove | Main pair | Dispatch pair | Counts pair |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 29.30 | 31.70 | 24.85 | 40.09 | 45.57 | 37.82 |
+| 2 | 49.71 | 45.50 | 3.30 | 54.76 | 50.71 | 8.48 |
+| 8 | 42.81 | 39.82 | 3.52 | 48.25 | 47.24 | 9.93 |
+
+The combined build completed the two- and eight-source pairs about 6.5×
+and 4.9× faster than main. The one-source difference is small relative
+to run-to-run variation. These results depend on downstream fan-out and
+overlapping proofs. Joins with many matches that differ only in anonymous
+columns can cost more to count than an existence check. Checkpoint loads
+also rebuild counts. Benchmark these separately on representative data.
+
+Run `cargo test --release --lib metadata_scales -- --nocapture` to inspect
+the sparse counter payload. For 1,024 visible Access rows the map had no
+entries at one proof, then 1,024 entries from two through eight proofs.
+Each holds a shared row pointer and a counter (16 KiB total on this host).
+This excludes table metadata, hash capacity, allocator overhead and
+temporary work queues. It is not an estimate of process memory.
+
+## Delta consolidation
+
+Use this script from the same checkout with each installed release wheel.
+Each invocation runs in a fresh process so peak resident memory can be
+measured independently on platforms with Python's `resource` module.
+
+```sh
+for overlap in 100 50 0; do
+    python python/benchmarks/deltas.py --overlap "$overlap"
+done
+```
+
+The initial world has 4,096 owners. Ownership and sharing both grant Access,
+which feeds six more views. Only the last view is subscribed. One commit
+replaces 1,024 owners with 1,024 shares. The next reverses the swap. At
+100% overlap the same keys keep access. At 0% every old key loses its last
+proof and every new key gains access. The script checks the delta sizes,
+reverse changes and restored view count. Timing includes Python conversion,
+commit and returned changes. Peak RSS includes setup, Python and the engine.
+
+These are medians across three interleaved runs per configuration on a
+shared Linux x86-64 machine with CPython 3.12 and one engine thread. Each
+run measures the median of 22 commits after a warm-up pair. The parent is
+`perf/mega-optimizations` at `0ba7254` (0.1.2.dev7). The new build is 0.1.2.dev8.
+
+| Overlap | Parent ms | Consolidated ms | Parent peak MiB | Consolidated peak MiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 100% | 33.61 | 4.09 | 21.1 | 21.1 |
+| 50% | 27.16 | 19.56 | 22.2 | 22.3 |
+| 0% | 33.39 | 29.11 | 24.1 | 24.3 |
+
+The full swap was about 8.2× faster in this workload. With no overlap the
+timings varied widely (25–44 ms on the new build), so the difference is
+inconclusive. Pending counts consume temporary space per distinct view
+row touched. Hashing can add overhead when few changes cancel.
+
+The Rust test `swap_retains_intermediate_rows_and_matches_immediate_propagation`
+compares the same swap with consolidation enabled and disabled. It holds
+references to all 7,168 affected Access and downstream rows. Immediate
+propagation removed and reinserted all 7,168. Consolidation replaced zero.
+Both paths emitted identical deltas for the swap and subsequent loss of
+the last proof with one and three threads.
+
+## Compact rows
+
+Run one width per process to isolate peak resident memory. The first
+invocation times operations. The second counts allocation calls separately.
+
+```sh
+for width in 1 2 3 4 5 8; do
+    cargo bench --locked --bench rows -- "$width" 50000
+    cargo bench --locked --bench rows -- "$width" 50000 --count
+done
+```
+
+Each process adds 50,000 distinct integer facts to Source in one
+`apply_facts` call. A single rule copies every column to Mirror, producing
+100,000 visible rows in total. The first column is unique and later columns
+cycle through 64 values. The benchmark checks each Mirror row with
+`contains`, removes all source facts and verifies that Mirror is empty.
+It excludes input construction from timing, uses one thread, keeps the
+default per-column indexes and suppresses client deltas. For the nullary
+case use `cargo bench --locked --bench rows -- 0 1`.
+
+For the baseline, use a separate checkout of `perf/mega-optimizations`
+at `bb043ed`. Copy `benches/rows.rs` and the `[[bench]]` entry for `rows`
+from Cargo.toml into that checkout. Run the same commands in both trees.
+
+The compact version stores zero through four IDs inline using
+`SmallVec`. On this 64-bit host the row header still occupies 24 bytes.
+Indexes keep their existing shared pointers. Asserting an already derived
+row now shares that allocation too. This avoids needing a separate arena
+and handle lifetime tracking. Wider buffers are sized for the known column
+count. The public fact representation stays unchanged.
+
+### Allocation and memory results
+
+Values are parent → compact. Allocation figures are calls per source row
+for the entire operation, including derived work. The benchmark executable
+counts Rust allocator calls to allocate, zero-allocate and reallocate.
+Linux peak RSS includes the whole process and caller input buffers.
+
+| Columns | Add calls | Read calls | Remove calls | Peak RSS (MiB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 12.17 → 8.17 | 1 → 0 | 5 → 3 | 41.9 → 39.0 |
+| 2 | 12.19 → 8.19 | 1 → 0 | 5 → 3 | 44.7 → 41.6 |
+| 3 | 12.22 → 8.22 | 1 → 0 | 5 → 3 | 47.1 → 44.3 |
+| 4 | 12.24 → 8.24 | 1 → 0 | 5 → 3 | 49.4 → 46.3 |
+| 5 | 12.26 → 12.26 | 2 → 1 | 6 → 5 | 51.4 → 51.4 |
+| 8 | 12.33 → 12.33 | 2 → 1 | 6 → 5 | 60.1 → 60.1 |
+
+### Throughput
+
+Each cell shows parent → compact in thousands of source rows or probes
+per second. Throughput and peak RSS are medians of five interleaved runs
+per build on a shared Linux x86-64 host. Counts come from a separate run.
+
+| Columns | Add | Read | Remove |
+| ---: | ---: | ---: | ---: |
+| 1 | 221.0 → 237.6 | 540.6 → 722.5 | 139.4 → 166.1 |
+| 2 | 109.3 → 159.8 | 445.5 → 1012.8 | 109.8 → 140.5 |
+| 3 | 135.4 → 143.7 | 681.8 → 811.3 | 72.4 → 96.3 |
+| 4 | 112.9 → 120.2 | 651.0 → 614.7 | 83.6 → 95.7 |
+| 5 | 92.2 → 93.0 | 629.8 → 798.6 | 72.9 → 87.7 |
+| 8 | 71.9 → 77.3 | 610.4 → 500.6 | 62.5 → 51.2 |
+
+The clearest gains were fewer allocation calls and lower peak RSS for
+short rows. Timing varied substantially across runs. Four-column reads
+and eight-column reads and removals had lower medians on this host.
+Check these cases against representative data before extrapolating.
+
+In a second set of five runs per build pinned to one CPU with
+`taskset -c 1`, four-column read throughput changed direction (674.0 →
+720.2 thousand/s) while inserts fell (109.2 → 91.3 thousand/s).
+Eight-column reads and removals were again slower (588.3 → 551.4 and
+59.8 → 54.2 thousand/s). The peak memory results for both widths repeated.
+
+## Integer hashing and packed keys
+
+Run each layout in a fresh process with the same CPU and thread settings.
+
+```sh
+cargo bench --locked --bench hashing
+cargo bench --locked --bench hashing -- --skew
+```
+
+The benchmark loads 65,536 Watch rows, then backfills an index declared
+as `[1, 0]`. Each tenant has 256 entities. Adjacent even and odd entities
+belong to different tenants, so both IDs in a missing pair exist in the
+dictionary and in the individual indexes. The uniform layout has 256
+tenants, each with one tag per entity. The skewed layout has 128 tenants.
+One holds 129 tags per entity, accounting for 33,024 rows. The rest have one.
+
+Four builds isolate the two changes. All use the same benchmark source.
+
+| Build | Integer hasher | Two-column key | How to reproduce |
+| --- | --- | --- | --- |
+| Parent | Standard | Row | `a3a490a` adds the benchmark to `c298d6b` |
+| Hash only | FoldHash | Row | `7e67831` |
+| Pack only | Standard | u64 | In a checkout of `a5a983a`, set the `IdState` alias in `src/ivm.rs` to `std::collections::hash_map::RandomState` |
+| Both | FoldHash | u64 | `a5a983a` |
+
+The tables show median **nanoseconds per input** (lower is better) and
+peak process RSS in MiB. Each run warms up once and takes the median
+of seven samples. Each cell is the median across six interleaved runs
+on a shared Linux x86-64 host pinned to one CPU, using one engine thread.
+
+- Member checks 4,096 complete rows with `contains_many`, half present.
+- Hit and miss each use 2,048 `query_many` patterns with the tag unbound.
+- Join inserts 2,048 requests for `Out(t,x,k) :- Request(t,x), Watch(t,x,k)`.
+- Update replaces the tag on 2,048 Watch rows in one transaction.
+- Setup, input construction, verification and restoration are outside the
+  timers. Client deltas are disabled. Peak RSS includes the whole process.
+
+### Uniform keys
+
+| Build | Member | Hit | Miss | Join | Update | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Parent | 598 | 1407.5 | 222 | 4012 | 12578 | 36.5 |
+| Hash only | 492.5 | 1340.5 | 183 | 3814 | 10982.5 | 34.8 |
+| Pack only | 474.5 | 1196.5 | 186 | 4252.5 | 11365.5 | 33.1 |
+| Both | 396.5 | 1178.5 | 139 | 3789.5 | 10375.5 | 29.8 |
+
+### Skewed keys
+
+| Build | Member | Hit | Miss | Join | Update | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Parent | 535 | 1675.5 | 244 | 5223.5 | 10787 | 26.9 |
+| Hash only | 545.5 | 1696 | 160 | 4437.5 | 9749 | 26.5 |
+| Pack only | 512.5 | 1652.5 | 196 | 5422.5 | 10932 | 25.5 |
+| Both | 595.5 | 1560.5 | 137.5 | 5217.5 | 9839 | 23.3 |
+
+The combined build reduced median composite miss time by 37% on uniform
+keys and 44% on skewed keys. Peak RSS fell by about 18% and 13%. Results
+varied by operation. With skew, join time was essentially flat and full-row
+membership took 11% longer. Membership bypasses the pair index, so even
+the pack-only variation on this control illustrates timing noise. Test
+representative distributions before predicting application gains.
+
+## Prepared queries
+
+```sh
+python python/benchmarks/prepared.py --batch 1024 --repeats 12
+```
+
+The Python benchmark uses 16,384 Watch facts across 32 tenants with two
+tags per entity. The join also reads Policy and Enabled, including a fixed
+string literal. Each relation has a two-column index. A quarter of the
+inputs miss. Every hit returns two rows. The benchmark compares every
+result against the equivalent text query, preserving order and empty groups.
+
+These are microseconds per input, except for preparation which is
+microseconds per new handle. Each number is the median of five run
+medians after a warm-up on a shared Linux x86-64 host pinned to one CPU
+with CPython 3.12 and release wheel 0.1.2.dev11.
+
+| Query | Prepare once | Text per call | Prepared per call | Prepared batch per input |
+| --- | ---: | ---: | ---: | ---: |
+| Watch lookup | 1.060 | 2.969 | 1.570 | 1.539 |
+| Three-table join | 2.459 | 6.998 | 2.558 | 2.593 |
+
+Text queries were formatted and escaped before timing. All timings include
+Python result construction. Text queries return dictionaries and prepared
+queries return tuples, so this measures the end-to-end API difference.
+Reusing a prepared join was about 2.7× faster than issuing the text query
+in this workload. Batch and individual prepared times were similar.
+Preparation is an extra cost, so keep a handle for repeated use.
+
+## Compiled rule joins
+
+Run a mode in a fresh process for timings and repeat with `--count` for
+allocation counts. The benchmark uses the same counting allocator as the
+short-row benchmark. Compare against `103f8e3` with only the new benchmark,
+its Cargo.toml entry and `benches/common/mod.rs` copied to the baseline.
+
+```sh
+for mode in unary pair chain fanout
+do
+  cargo bench --locked --bench rule_plans -- "$mode"
+  cargo bench --locked --bench rule_plans -- "$mode" --count
+done
+```
+
+Installation commits 1,024 staged rules with distinct heads and empty input
+tables. This includes plan compilation, dispatch registration, initial
+evaluation and dependency bookkeeping. Parsing and staging are outside the
+timer. A separate engine measures 12 cycles of adding and removing 1,024
+Trigger facts per transaction after one warm-up cycle. Each cycle has two
+commits, for 24,576 input changes in total. The benchmark checks the output
+count after warm-up and verifies that removals clear the view. The tests
+compare individual proofs against the general join walker.
+
+- Unary copies Trigger to a view.
+- Pair joins Trigger with Watch on tenant and entity.
+- Chain joins Trigger, Watch, Policy, Enabled and Owner with one proof per key.
+- Fanout uses the same five relations with 16 proofs per output.
+
+All cases use one thread and empty subscriptions. The four lookup tables
+have composite indexes on their first two columns. The data and input
+batches are constructed outside the update timer. Peak RSS from Linux
+`VmHWM` covers the whole process, including the catalog and staged inputs.
+
+The compiled layout supports two through eight input occurrences, at most
+eight columns per input and at most sixteen variable slots. Each qualifying
+rule retains one small array with ten bytes per occurrence plus the boxed
+slice handle on the plan. The array is shared by workers. The bounded
+executor keeps variable slots and join steps on the stack. Single-input
+rules have no join to plan and stay on the original path. The unary case is
+a control for timing variation.
+
+Medians over 21 fresh processes per mode and build on a shared Linux
+x86-64 host, pinned to one CPU. Runs alternated which binary went first.
+Each cell shows `103f8e3` → compiled. Rates are rules installed per second
+and input changes per second. The last column is peak process memory.
+
+| Mode | Installation/s | Changes/s | Change in throughput | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Unary | 349,188 → 429,947 | 696,429 → 740,348 | +6.3% | 7.00 → 7.10 |
+| Pair | 254,082 → 291,211 | 596,556 → 594,784 | -0.3% | 7.01 → 7.05 |
+| Chain | 185,090 → 153,523 | 253,275 → 314,554 | +24.2% | 6.91 → 6.97 |
+| Fanout | 155,706 → 159,161 | 30,860 → 34,526 | +11.9% | 15.58 → 15.62 |
+
+Allocation calls in a separate run with counting enabled, covering the
+full 1,024-rule installation or the 24 timed commits. Counts include
+reallocations and can vary slightly with hash table growth.
+
+| Mode | Installation calls | Commit calls | Reduction in commit calls |
+| --- | ---: | ---: | ---: |
+| Unary | 19,867 → 19,867 | 108,982 → 109,008 | 0.0% |
+| Pair | 25,010 → 22,962 | 158,144 → 59,851 | 62.2% |
+| Chain | 40,441 → 38,393 | 231,879 → 59,836 | 74.2% |
+| Fanout | 40,441 → 38,393 | 1,337,877 → 428,579 | 68.0% |
+
+The two five-input workloads improved commit throughput in 15 and 18 of
+21 paired runs respectively. The two-input join used fewer allocation
+calls with little difference between throughput medians. Peak RSS moved
+by less than 0.1 MiB in each mode. The unary control also moved despite
+using the original walker, so small timing differences merit caution.
+
+Installation was particularly noisy. Chain and Fanout install identical
+rules on empty tables before constructing their different input data.
+The separate installation medians moved by −17.1% and +2.2%. Pooling
+those identical installation phases across 42 runs per build gives
+157,842 → 156,342 rules/s (−1.0%). Measure startup and steady-state
+changes separately on a representative game or application.
+
+## Dictionary compaction
+
+```sh
+cargo bench --locked --bench dictionary -- --tail
+cargo bench --locked --bench dictionary
+cargo bench --locked --bench dictionary -- --tail --memory
+cargo bench --locked --bench dictionary -- --memory
+```
+
+Each process starts with 10,000 Watch facts, 32 Allowed facts and 10,000
+derived Out rows. Both Watch and Out have a two-column composite index.
+Each of five rounds inserts and retracts 100,000 unique 64-character
+strings in batches of 10,000. The engine also keeps one new Watch value
+per round. Each round verifies the dictionary counts, view cardinality and
+membership of the new result.
+
+- `--tail` creates the survivor first. All dead IDs are at the end of
+  the dictionary, so the remaining IDs and indexes can stay in place.
+- The default creates the survivor last. Its new ID requires remapping
+  Watch and Out, including their indexes. Allowed can keep its indexes.
+
+Heap tracking uses the benchmark's system allocator wrapper. It measures
+outstanding requested bytes before, during and after each compaction.
+The peak includes the starting heap. It excludes allocator metadata,
+internal copies during reallocation and pages cached by the allocator.
+Process peak RSS covers the entire run, including staging and commits.
+The timing runs disable heap tracking and measure only `Engine::compact()`.
+
+The table uses a release build on a shared Linux x86-64 host pinned to
+one CPU. Each layout has five heap samples and ten pause measurements
+from two separate timing processes. RSS is the larger timing-process peak.
+
+| Layout | Median heap before / peak / after (MiB) | Peak RSS (MiB) | Median pause (ms) | Observed range (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Dead suffix | 34.42 / 34.43 / 9.53 | 45.56 | 36.22 | 26.21–85.20 |
+| Remap two tables | 34.38 / 34.39 / 9.49 | 47.23 | 52.85 | 45.14–80.97 |
+
+Each compaction reclaimed exactly 100,000 values, leaving 10,002 after
+the first round and 10,006 after the fifth. The median reduction in
+outstanding heap requests was about 24.9 MiB in both layouts. An allocator
+can retain freed pages, so process RSS may stay high. This workload has
+far more dead than live values. With a larger surviving world, rebuilding
+indexes may take longer and require more temporary memory. Schedule
+compaction explicitly outside frame-sensitive gameplay.
+
+## Commit profiling
+
+```sh
+python python/benchmarks/profiling.py --batch 2048 --repeats 7
+python python/benchmarks/profiling.py --batch 2048 --repeats 7 --profile
+python python/benchmarks/profiling.py --batch 4096 --repeats 7
+python python/benchmarks/profiling.py --batch 4096 --repeats 7 --profile
+```
+
+Run the unprofiled commands with both wheels and the profiled commands
+with dev16. Each pair adds a batch of Request tuples and retracts the
+same batch. Each request joins two indexed Watch rows with Enabled,
+yielding two Hit rows and one Out row with two independent proofs.
+Subscriptions are empty. The timer includes tuple conversion, commit,
+report construction when enabled and conversion of the empty delta.
+Setup, checking Out cardinality and reading snapshots are outside the
+timed calls. Two warm-up pairs precede each process's seven samples.
+
+These are medians of 12 fresh process medians per configuration on a
+shared Linux x86-64 host, CPython 3.12, one engine thread pinned to one
+CPU. Each of the six possible configuration orders ran twice. Baseline
+is the dev15 wheel from the source tree merged at `03a7023`. Times are
+elapsed milliseconds per add/remove pair.
+
+| Requests | Baseline | dev16 off | dev16 on | Off vs baseline | On vs off |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 14.51 | 13.92 | 17.92 | −4.1% | +28.7% |
+| 4,096 | 40.31 | 37.47 | 54.43 | −7.0% | +45.3% |
+
+The disabled build was slower than baseline in 5 of 12 and 6 of 12
+paired runs. The lower medians do not establish a speedup. For example,
+at 4,096 requests the baseline process medians ranged from 29.19 to
+54.12 ms and the disabled build ranged from 28.20 to 54.40 ms.
+
+Recording was slower than leaving profiling off in 9 of 12 and 12 of
+12 runs respectively. Each support mutation reads the clock twice while
+recording, and each rule evaluation updates statistics. Enable diagnostics
+for short intervals and turn them off when comparing production throughput.

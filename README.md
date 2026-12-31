@@ -138,9 +138,9 @@ never matched.
   `stats.symbols_before`, `stats.symbols_after` and `stats.reclaimed()`.
 - Python callers use [engine.compact()](python/README.md#dictionary-compaction).
 - The CLI, Godot and C bindings accept the same `compact` command.
-  In Godot use `JSON.parse_string(world.execute("compact"))`.
+  In Godot use `world.compact()`.
 
-Direct Rust and Python calls reject an open batch without changing it.
+Direct Rust, Godot and Python calls reject an open batch without changing it.
 A failed text command follows the usual rollback rule. Compaction preserves
 rules, prepared queries, indexes, subscriptions and thread settings. It
 can pause for longer when live IDs move and indexes need rebuilding.
@@ -196,15 +196,11 @@ mud::Engine::verify("world.mud")?;
 world.load("world.mud")?;
 ```
 
-Godot can convert its per-user save path to a native path.
+In Godot, the native checkpoint helpers resolve `user://` automatically.
 
 ```gdscript
-var path = JSON.stringify(ProjectSettings.globalize_path("user://world.mud"))
-var reply = JSON.parse_string(world.execute("save " + path))
-if reply.get("ok", false):
-    print("Checkpoint saved")
-else:
-    push_error(reply.error)
+if world.save("user://world.mud") == null:
+    push_error(world.last_error())
 ```
 
 Checkpoints include declared arities (even for empty tables), rules, asserted
@@ -239,10 +235,17 @@ Copy the artifact's `addons/mud` folder into `res://addons/mud` and restart the 
 var world = MudEngine.new()
 
 func _ready():
-    world.execute('Player("tom")')
-    var result = JSON.parse_string(world.execute("?Player(name)"))
-    print(result.rows)
+    if world.apply_facts([["Player", "tom"]], []) == null:
+        push_error(world.last_error())
+        return
+    print(world.contains("Player", ["tom"]))
+    print(world.query("Player(name)"))
 ```
+
+See the [GDScript API and Python equivalents](godot/README.md) for
+batches, prepared joins, subscriptions, profiling and checkpoints.
+Existing scripts can keep using `execute` for JSON text. Use
+`execute_native` for a Godot dictionary.
 
 On Linux, a first headless editor import can abort at shutdown when it discovers the extension late. The smoke project pre-registers the extension before launching Godot. For your own project, with the editor closed, add `res://addons/mud/mud.gdextension` on its own line in `.godot/extension_list.cfg` if needed. Preserve existing entries.
 

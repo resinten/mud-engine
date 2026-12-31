@@ -30,8 +30,9 @@ Restart clears the world.
 
 1. [main.gd](main.gd) connects each object's `mouse_entered` signal to
    `select_item`. The same function handles clicks and keyboard focus.
-2. [rules.gd](rules.gd) asks the live extension for every matching verb.
-   For the chest, the command is `?CanDo("keeper","chest",verb)`.
+2. [rules.gd](rules.gd) prepares `CanDo(p,i,verb)` once and indexes the
+   player and item columns. Hovering over the chest calls
+   `available.query(["keeper", "chest"])`. Each result row contains a verb.
 3. The interface creates one button per returned binding. For example,
    the engine derives the unlock command with this rule.
 
@@ -40,7 +41,7 @@ Restart clears the world.
    ```
 
 4. On activation, `perform` checks availability again and commits the
-   corresponding fact changes together. The engine maintains the derived
+   corresponding fact changes together with `apply_facts`. The engine maintains the derived
    commands. Godot refreshes the picture, inventory and current menu immediately.
    The artwork in [harbor.gd](harbor.gd) is drawn in GDScript.
 

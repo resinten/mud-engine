@@ -116,7 +116,7 @@ func _process(_delta):
             select_item(selected)
 
 func exists(pattern: String) -> bool:
-    return not world.query(pattern).is_empty()
+    return world.engine.exists(pattern) == true
 
 func refresh():
     var loose := exists('Loose("key")')

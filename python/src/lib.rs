@@ -254,35 +254,7 @@ impl Engine {
     /// Apply fact and rule changes atomically. Return the net added and removed rows.
     fn apply(&mut self, py: Python<'_>, changes: Vec<String>) -> PyResult<Py<PyAny>> {
         let result = py
-            .detach(|| {
-                if self.world.in_transaction() {
-                    return Err("apply requires no open transaction".to_owned());
-                }
-                self.world.execute("begin")?;
-                for text in changes {
-                    let line = text.trim();
-                    let cmd = line.split_whitespace().next().unwrap_or("");
-                    if line.starts_with('?')
-                        || matches!(
-                            cmd,
-                            "begin"
-                                | "commit"
-                                | "rollback"
-                                | "compact"
-                                | "load"
-                                | "save"
-                                | "verify"
-                                | "rules"
-                                | "tables"
-                        )
-                    {
-                        self.world.execute("rollback")?;
-                        return Err("apply accepts only fact and rule changes".into());
-                    }
-                    self.world.execute(line)?;
-                }
-                self.world.execute("commit")
-            })
+            .detach(|| self.world.apply(changes))
             .map_err(EngineError::new_err)?;
         self.response(py, result, 0)
     }

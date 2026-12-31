@@ -26,39 +26,43 @@ const SETUP = [
 
 # Each command changes several facts together. String IDs match SETUP.
 const EFFECTS = {
-    "take": ['-Loose("key")', 'Has("keeper","key")'],
-    "unlock": ['-Locked("chest")', 'Unlocked("chest")'],
-    "open": ['-Unlocked("chest")', 'Open("chest")'],
-    "take oil": ['-Inside("chest","oil")', 'Has("keeper","oil")'],
-    "light": ['-Dark("beacon")', '-Has("keeper","oil")', 'Lit("beacon")'],
-    "signal": ['-Approaching("ferry")', 'Safe("ferry")'],
+    "take": {"add": [["Has", "keeper", "key"]], "remove": [["Loose", "key"]]},
+    "unlock": {"add": [["Unlocked", "chest"]], "remove": [["Locked", "chest"]]},
+    "open": {"add": [["Open", "chest"]], "remove": [["Unlocked", "chest"]]},
+    "take oil": {"add": [["Has", "keeper", "oil"]], "remove": [["Inside", "chest", "oil"]]},
+    "light": {"add": [["Lit", "beacon"]], "remove": [["Dark", "beacon"], ["Has", "keeper", "oil"]]},
+    "signal": {"add": [["Safe", "ferry"]], "remove": [["Approaching", "ferry"]]},
 }
 
 var engine := MudEngine.new()
+var available: MudPreparedQuery
 
 func _init():
-    transact(SETUP)
-
-func transact(lines: Array) -> Dictionary:
-    var answer: Dictionary = {}
-    for command in ["begin"] + lines + ["commit"]:
-        answer = JSON.parse_string(engine.execute(command))
-        if answer.has("error"):
-            push_error(answer.error)
-            break
-    return answer
+    if engine.apply(SETUP) == null:
+        push_error(engine.last_error())
+        return
+    engine.create_index("CanDo", [0, 1])
+    available = engine.prepare("CanDo(p,i,verb)", ["p", "i"])
+    if available == null:
+        push_error(engine.last_error())
 
 func query(pattern: String) -> Array:
-    var answer: Dictionary = JSON.parse_string(engine.execute("?" + pattern))
-    if answer.has("error"):
-        push_error(answer.error)
+    var rows = engine.query(pattern)
+    if rows == null:
+        push_error(engine.last_error())
         return []
-    return answer.rows
+    return rows
 
 func actions(item: String) -> Array[String]:
     var result: Array[String] = []
-    for row in query('CanDo("keeper",%s,verb)' % JSON.stringify(item)):
-        result.append(row.verb)
+    if available == null:
+        return result
+    var rows = available.query(["keeper", item])
+    if rows == null:
+        push_error(available.last_error())
+        return result
+    for row in rows:
+        result.append(row[0])
     return result
 
 func perform(item: String, verb: String) -> Dictionary:
@@ -69,4 +73,8 @@ func perform(item: String, verb: String) -> Dictionary:
         return {}
     if not EFFECTS.has(verb):
         return {"error": "No game handler for " + verb}
-    return transact(EFFECTS[verb])
+    var changes: Dictionary = EFFECTS[verb]
+    var delta = engine.apply_facts(changes.add, changes.remove)
+    if delta == null:
+        return {"error": engine.last_error()}
+    return delta

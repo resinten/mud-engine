@@ -33,43 +33,12 @@ struct World {
     plans: HashMap<i64, PreparedQuery>,
 }
 
-fn apply(engine: &mut Engine, commands: Vec<&str>) -> Result<Value> {
-    if engine.in_transaction() {
-        return Err("apply requires no open transaction".into());
-    }
-    engine.execute("begin")?;
-    for line in commands {
-        let line = line.trim();
-        let cmd = line.split_whitespace().next().unwrap_or("");
-        if line.starts_with('?')
-            || matches!(
-                cmd,
-                "begin"
-                    | "commit"
-                    | "rollback"
-                    | "compact"
-                    | "load"
-                    | "save"
-                    | "verify"
-                    | "rules"
-                    | "tables"
-            )
-        {
-            engine.execute("rollback")?;
-            return Err("apply accepts only fact and rule changes".into());
-        }
-        // execute cancels the transaction on a parse or validation error.
-        engine.execute(line)?;
-    }
-    engine.execute("commit")
-}
-
 impl World {
     fn request(&mut self, op: &str, mut input: Input<'_>, out: &mut Output) -> Result<()> {
         let e = &mut self.engine;
         match op {
             "execute" => out.value(&e.execute(input.text()?)?)?,
-            "apply" => out.value(&apply(e, input.list(Input::text)?)?)?,
+            "apply" => out.value(&e.apply(input.list(Input::text)?)?)?,
             "applyFacts" => {
                 out.value(&e.apply_facts(input.list(Input::fact)?, input.list(Input::fact)?)?)?
             }

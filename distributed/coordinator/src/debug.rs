@@ -1,6 +1,6 @@
 //! The existing mud client speaks newline-delimited JSON replies over loopback.
 //! Keep all worker I/O on the coordinator thread, including fatal error handling.
-use super::{read_command, respond, write_reply, Cluster, Session};
+use super::{respond, write_reply, Cluster, Event, Session};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -8,12 +8,7 @@ use std::sync::mpsc::{sync_channel, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-enum Event {
-    Input(io::Result<String>),
-    Console(String, Session, SyncSender<(Session, Value)>),
-}
-
-pub fn serve(mut cluster: Cluster, writable: bool) -> io::Result<()> {
+pub(super) fn listen(console: SyncSender<Event>, writable: bool) -> io::Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let mut bytes = [0; 16];
@@ -21,10 +16,6 @@ pub fn serve(mut cluster: Cluster, writable: bool) -> io::Result<()> {
     let token = format!("{:032x}", u128::from_be_bytes(bytes));
     eprintln!("{}", json!({"port":port,"token":token,"writable":writable}));
 
-    // Backpressure both producers. A slow terminal never holds the coordinator
-    // while reading the next line or writing a reply over the network.
-    let (send, events) = sync_channel(0);
-    let console = send.clone();
     thread::spawn(move || {
         let mut active: Option<thread::JoinHandle<()>> = None;
         for socket in listener.incoming() {
@@ -41,34 +32,6 @@ pub fn serve(mut cluster: Cluster, writable: bool) -> io::Result<()> {
             }));
         }
     });
-    thread::spawn(move || {
-        let mut input = io::stdin().lock();
-        loop {
-            let mut line = String::new();
-            let command = read_command(&mut input, &mut line).map(|_| line);
-            let done = command.as_ref().map_or(true, String::is_empty);
-            if send.send(Event::Input(command)).is_err() || done {
-                break;
-            }
-        }
-    });
-    let mut host = Session::default();
-    let mut output = io::stdout().lock();
-    for event in events {
-        match event {
-            Event::Input(line) => {
-                let line = line?;
-                if line.is_empty() {
-                    break;
-                }
-                write_reply(&mut output, &respond(&mut cluster, &mut host, &line)?)?;
-            }
-            Event::Console(line, mut session, reply) => {
-                let value = command(&mut cluster, &host, &mut session, line.trim(), writable)?;
-                let _ = reply.send((session, value));
-            }
-        }
-    }
     Ok(())
 }
 
@@ -112,7 +75,7 @@ fn client(mut socket: TcpStream, token: &str, events: SyncSender<Event>) -> io::
     }
 }
 
-fn command(
+pub(super) fn command(
     cluster: &mut Cluster,
     host: &Session,
     session: &mut Session,
@@ -136,7 +99,7 @@ fn command(
     }
     let mut result = respond(cluster, session, line)?;
     // The stock Ratatui client renders 'rows' for otherwise unknown replies.
-    if line == "status" || result.get("checkpoint").is_some() {
+    if line == "status" || result.get("checkpoint").is_some() || result.get("halted").is_some() {
         result["rows"] = json!([result]);
     }
     Ok(result)

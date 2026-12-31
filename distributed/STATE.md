@@ -11,6 +11,14 @@ The coordinator manages transactions, checksums, checkpoint epochs and replay. T
 
 A location identifies one world. Switching to an empty location starts a fresh world. There is no automatic migration between locations.
 
+## Durability and scheduling
+
+New adapter locations use `--durability checkpoint`. Every ordinary commit updates the live cluster without writing to storage. Automatic snapshots default to 300 seconds after the first unsaved commit. Use `--checkpoint-every 500` for a batch count, `--checkpoint-interval 60` for a timer or both to use the first trigger reached. Either flag replaces the default schedule. Set `--checkpoint-interval 0` alone for manual-only snapshots. Closing stdin does not flush pending changes.
+
+New local directories use `--durability journal`, with manual snapshots by default. Existing locations use the mode recorded in `CURRENT`. Older manifests imply journal mode. An explicit `--durability` selects a mode for this launch and persists it with the next manifest update. When switching from journal to checkpoint mode, first recover the published tail. Then checkpoint the next batch to persist the new mode. Schedules are launch settings.
+
+The coordinator reports live, durable and checkpoint epochs through `status`. See [client controls](README.md#restore-from-a-client) for halting writes, restoring the latest snapshot and resuming. An explicit rollback of a durable tail updates the manifest and removes the discarded journal, even during a mode transition.
+
 ## Start with S3
 
 Use an existing general-purpose S3 bucket and a **dedicated, nonempty prefix**. The adapter creates the objects. Never share or nest prefixes with another application. Keep the bucket private. Use the correct region and a role with access to that prefix.
@@ -38,7 +46,7 @@ checkpoint
 status
 ```
 
-Close stdin, then restart with the same URI and worker count on a new coordinator. `?Player(zone,name)` returns only Eve. `status` reports epoch 2 and checkpoint epoch 1. Retry the exact epoch 2 request if its reply was lost. Restarting downloads the snapshots and replays the journal automatically.
+The live epoch is 2. The checkpoint and durable epochs are 1. Close stdin before the next automatic checkpoint, then restart with the same URI and worker count. `?Player(zone,name)` returns both Tom and Eve. Replay epoch 2 to remove Tom again. Send `checkpoint` to save the removal immediately. In journal mode both commits are already durable and restart replays the removal automatically.
 
 ## Permissions and failure handling
 
@@ -49,11 +57,15 @@ Grant the coordinator the following permissions for its dedicated location.
 - `s3:DeleteObject` for obsolete journal and snapshot objects, and `s3:AbortMultipartUpload` for failed uploads. Exclude `CURRENT` from delete permissions where possible.
 - For SSE-KMS, allow the role to use the configured key for data key generation and decryption. The adapter uses the bucket's default encryption.
 
-Run **one active coordinator per prefix**. S3 uses optimistic concurrency. A second process can open the same state and serve stale reads. Each session creates an independent random writer ID and writes only to its own object keys. Publishing `CURRENT` uses `If-None-Match: *` for new state or `If-Match` with the last observed ETag. A losing writer stops without acknowledging the conflicting mutation. There is no distributed lease or automatic failover.
+Run **one active coordinator per prefix**. S3 uses optimistic concurrency. A second process can open the same state and serve stale reads. Each session creates an independent random writer ID and writes only to its own object keys. Publishing `CURRENT` uses `If-None-Match: *` for new state or `If-Match` with the last observed ETag. A losing writer stops at publication. In checkpoint mode it may already have acknowledged in-memory changes and served reads. There is no distributed lease or automatic failover.
 
-Every transaction waits for its journal upload and a conditional manifest PUT. These two serial requests can dominate latency for small batches. Batch changes and use subscriptions to limit journaled results. `checkpoint` pauses new commands, streams each worker through a private temporary file and uploads its snapshot. Only after all uploads succeed does the coordinator replace `CURRENT`. The SDK uses multipart uploads for large files. Reserve temporary disk for the largest shard or journal entry. Monitor the cost of storage, requests and replay, particularly across regions.
+In checkpoint mode, startup reads the manifest or checks for an empty prefix. The first checkpoint reserves an empty manifest before uploading any data, allowing recovery if the first upload fails. Each checkpoint uploads the shards and a single latest-batch retry record, then conditionally publishes the new manifest. Repeating a checkpoint without new commits performs no writes.
 
-If publication fails or the connection breaks, restart from the same URI and retry the last numbered batch. An error after a successful PUT can leave the outcome unknown until recovery. A missing manifest in a nonempty prefix, missing objects, bad checksums or an incompatible worker count stop startup.
+In journal mode every batch additionally waits for its journal upload and a conditional manifest PUT. These two serial requests can dominate latency for small batches. Batch changes and use subscriptions to limit journaled results.
+
+`checkpoint` pauses new commands, streams each worker through a private temporary file and uploads its snapshot. Only after all uploads succeed does the coordinator replace `CURRENT`. The SDK uses multipart uploads for large files. Reserve temporary disk for the largest shard or journal entry. Monitor the cost of storage, requests and replay, particularly across regions.
+
+If publication fails or the connection breaks, restart from the same URI, check the recovered epoch and replay missing batches from that point. An error after a successful PUT can leave the outcome unknown until recovery. A missing manifest in a nonempty prefix, missing objects, bad checksums or an incompatible worker count stop startup.
 
 Checkpoint cleanup removes superseded objects in batches and retains the latest journal entry for retries. Cleanup errors are warnings after publication. Failed attempts can leave unreferenced objects. Consider a lifecycle rule to abort incomplete multipart uploads. Avoid age-based expiry of current objects, including data under older writer IDs. A recent manifest can still reference them. Versioned buckets may retain older versions and delete markers. Back up or inspect the whole prefix while stopped.
 

@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io;
+use std::time::{Duration, Instant};
 
 // Only client errors allow another command. After any transport, storage
 // or commit failure, exit and drop every worker, even those that succeeded.
@@ -40,6 +41,11 @@ pub struct Cluster {
     schema: Schema,
     store: Option<Store>,
     last: Option<Record>,
+    every: u64,
+    interval: Duration,
+    dirty_since: Option<Instant>,
+    halted: bool,
+    generation: u64,
 }
 
 // Staging is private to each input. Every read goes to the committed workers.
@@ -47,6 +53,7 @@ pub struct Cluster {
 pub struct Session {
     pending: Option<Vec<String>>,
     size: usize,
+    generation: u64,
 }
 
 // Send to all destinations before waiting. Always drain all replies, including
@@ -64,6 +71,26 @@ fn replies(responses: Vec<Reply>) -> Result<Vec<Value>> {
         .collect::<std::result::Result<_, _>>()?)
 }
 
+// Once any worker has imported, a failure must terminate the coordinator.
+// Never serve a mixture of new and restored shards.
+fn snapshot_schema(peers: &mut [Peer]) -> io::Result<Schema> {
+    let mut schema = Schema::new();
+    for reply in round(peers, &Request::Tables)? {
+        let response = reply.map_err(io::Error::other)?;
+        for table in response["tables"].as_array().unwrap() {
+            let name = table["name"].as_str().unwrap();
+            let arity = table["arity"].as_u64().unwrap() as usize;
+            if schema
+                .insert(name.into(), arity)
+                .is_some_and(|old| old != arity)
+            {
+                return Err(io::Error::other("inconsistent checkpoint schema"));
+            }
+        }
+    }
+    Ok(schema)
+}
+
 impl Session {
     pub fn in_transaction(&self) -> bool {
         self.pending.is_some()
@@ -71,20 +98,18 @@ impl Session {
 }
 
 impl Cluster {
-    pub fn start(mut peers: Vec<Peer>, mut store: Option<Store>) -> Result<Self> {
+    pub fn start(
+        mut peers: Vec<Peer>,
+        mut store: Option<Store>,
+        every: u64,
+        interval: Duration,
+    ) -> Result<Self> {
         let mut schema = Schema::new();
         let mut last = None;
         if let Some(disk) = &mut store {
             let snapshot = disk.restore(&mut peers)?;
             if snapshot != 0 {
-                for response in replies(round(&mut peers, &Request::Tables)?)? {
-                    for table in response["tables"].as_array().unwrap() {
-                        schema.insert(
-                            table["name"].as_str().unwrap().to_owned(),
-                            table["arity"].as_u64().unwrap() as usize,
-                        );
-                    }
-                }
+                schema = snapshot_schema(&mut peers)?;
             }
             // Replay only the committed suffix. Suppress side effects and
             // large deltas even if the original session used subscriptions.
@@ -101,7 +126,16 @@ impl Cluster {
                 last = Some(disk.read_batch(snapshot)?);
             }
         }
+        let dirty_since = store
+            .as_ref()
+            .filter(|s| s.epoch() > s.snapshot())
+            .map(|_| Instant::now());
         Ok(Self {
+            every,
+            interval,
+            dirty_since,
+            halted: false,
+            generation: 0,
             peers,
             schema,
             store,
@@ -138,7 +172,73 @@ impl Cluster {
         }
         let result = record.reply.clone();
         self.last = Some(record);
+        if let Some(store) = &self.store {
+            self.dirty_since.get_or_insert_with(Instant::now);
+            if self.every != 0 && epoch - store.snapshot() >= self.every {
+                self.checkpoint()?;
+            }
+        }
         Ok(result)
+    }
+
+    pub fn wait_time(&self) -> Option<Duration> {
+        if self.halted || self.interval.is_zero() {
+            return None;
+        }
+        Some(self.interval.saturating_sub(self.dirty_since?.elapsed()))
+    }
+
+    pub fn checkpoint(&mut self) -> io::Result<()> {
+        if let (Some(store), Some(record)) = (&mut self.store, &self.last) {
+            store.checkpoint(&mut self.peers, record)?;
+        }
+        self.dirty_since = None;
+        Ok(())
+    }
+
+    fn control(&mut self, verb: &str, arg: &str) -> Result<Value> {
+        if verb != "restore" && !arg.is_empty() {
+            return Err(format!("usage: {verb}").into());
+        }
+        let store = self
+            .store
+            .as_mut()
+            .ok_or_else(|| format!("{verb} requires --state"))?;
+        match verb {
+            "checkpoint" => {
+                self.checkpoint()?;
+                Ok(json!({"checkpoint":self.epoch(), "ok":true}))
+            }
+            "halt" | "resume" => {
+                if verb == "halt" && !self.halted {
+                    // A debug transaction staged before the halt cannot be
+                    // committed against a restored world after resume.
+                    self.generation += 1;
+                }
+                self.halted = verb == "halt";
+                Ok(json!({"halted":self.halted, "epoch":self.epoch()}))
+            }
+            "restore" => {
+                if !self.halted {
+                    return Err("halt before restoring a checkpoint".to_owned().into());
+                }
+                let epoch = store.snapshot();
+                if epoch == 0 {
+                    return Err("no checkpoint available".to_owned().into());
+                }
+                if !arg.is_empty() && arg.parse::<u64>() != Ok(epoch) {
+                    return Err(format!("latest checkpoint is {epoch}, restore cancelled").into());
+                }
+                let record = store.read_batch(epoch)?;
+                store.restore(&mut self.peers)?;
+                self.schema = snapshot_schema(&mut self.peers)?;
+                store.rewind()?;
+                self.last = Some(record);
+                self.dirty_since = None;
+                Ok(json!({"halted":true,"restored":epoch,"epoch":epoch}))
+            }
+            _ => unreachable!(),
+        }
     }
 
     fn query(&mut self, body: &str) -> Result<Value> {
@@ -187,6 +287,9 @@ impl Cluster {
         if let Some(session) = status {
             return Ok(json!({"epoch":self.epoch(), "shards":shards,
                 "persistent":self.store.is_some(), "in_transaction":session.in_transaction(),
+                "halted":self.halted, "durability":self.store.as_ref().map(|s| s.durability),
+                "durable_epoch":self.store.as_ref().map(Store::epoch),
+                "checkpoint_every":self.every, "checkpoint_interval":self.interval.as_secs(),
                 "checkpoint_epoch":self.store.as_ref().map(Store::snapshot)}));
         }
         let catalog: Vec<_> = tables
@@ -205,11 +308,27 @@ impl Cluster {
     }
 
     fn command(&mut self, session: &mut Session, line: &str) -> Result<Value> {
+        if session.in_transaction() && session.generation != self.generation {
+            return Err("transaction invalidated by halt".to_owned().into());
+        }
+        let (verb, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        if matches!(verb, "checkpoint" | "halt" | "resume" | "restore") {
+            if session.in_transaction() {
+                return Err("finish the open transaction first".to_owned().into());
+            }
+            return self.control(verb, arg.trim());
+        }
+        if self.halted
+            && !(line == "status" || line.starts_with('?') || matches!(verb, "tables" | "rules"))
+        {
+            return Err("cluster halted, resume before writing".to_owned().into());
+        }
         let ok = json!({"ok":true});
         if line == "begin" {
             if session.pending.is_some() {
                 return Err("already in transaction".to_owned().into());
             }
+            session.generation = self.generation;
             session.size = 0;
             session.pending = Some(Vec::new());
             return Ok(ok);
@@ -228,7 +347,6 @@ impl Cluster {
         if line == "status" {
             return self.catalog("", Some(session));
         }
-        let (verb, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         if verb == "tables" {
             return self.catalog(arg.trim(), None);
         }
@@ -241,7 +359,7 @@ impl Cluster {
                 .retain(|r| r.as_str().unwrap().starts_with(arg.trim()));
             return Ok(value);
         }
-        if line.starts_with('{') || matches!(verb, "checkpoint" | "subscribe") {
+        if line.starts_with('{') || verb == "subscribe" {
             if session.pending.is_some() {
                 return Err("finish the open transaction first".to_owned().into());
             }
@@ -249,23 +367,13 @@ impl Cluster {
                 let batch: Batch = serde_json::from_str(line).map_err(|e| e.to_string())?;
                 return self.commit(batch.changes, Some(batch.epoch));
             }
-            if verb == "subscribe" {
-                let names = if arg.trim() == "*" {
-                    None
-                } else {
-                    Some(serde_json::from_str(arg).map_err(|e| e.to_string())?)
-                };
-                replies(round(&mut self.peers, &Request::Subscribe(names))?)?;
-                return Ok(ok);
-            }
-            if !arg.is_empty() {
-                return Err("usage: checkpoint".to_owned().into());
-            }
-            self.store
-                .as_mut()
-                .ok_or("checkpoint requires --state DIR".to_string())?
-                .checkpoint(&mut self.peers)?;
-            return Ok(json!({"checkpoint":self.epoch(), "ok":true}));
+            let names = if arg.trim() == "*" {
+                None
+            } else {
+                Some(serde_json::from_str(arg).map_err(|e| e.to_string())?)
+            };
+            replies(round(&mut self.peers, &Request::Subscribe(names))?)?;
+            return Ok(ok);
         }
         if let Some(batch) = &mut session.pending {
             session.size += line.len() + 1;

@@ -120,6 +120,13 @@ To include the original Java prototype, put its matching JAR and native
 library in the same directory and add `--baseline /path/to/directory`.
 Six runs exercise all six execution orders.
 
+## Experimental C ABI comparison
+
+[The FFM benchmark](../BENCHMARK.md#java-foreign-function-and-memory-experiment)
+compares this Java 17 binding with a JDK 22+ client of the structured
+C ABI. Its sources live under `benchmarks/ffm` and are excluded from
+`mud.jar`. Existing games continue to use JNI with no API changes.
+
 ## Memory and JNI
 
 These optimizations apply automatically. `contains` returns a primitive

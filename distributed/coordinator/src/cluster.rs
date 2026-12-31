@@ -1,5 +1,5 @@
 use crate::peer::Fleet;
-use crate::placement::{self, Schema};
+use crate::placement::{self, Routing, Schema};
 use crate::store::{Record, Store};
 use mud_cluster_protocol::{Reply, Request, MAX_INPUT};
 use serde::Deserialize;
@@ -37,6 +37,8 @@ struct Batch {
 }
 
 pub struct Cluster {
+    parallel_groups: u64,
+    parallel_transactions: u64,
     peers: Fleet,
     schema: Schema,
     subscriptions: Option<Vec<String>>,
@@ -136,6 +138,8 @@ impl Cluster {
             .filter(|s| s.epoch() > s.snapshot())
             .map(|_| Instant::now());
         Ok(Self {
+            parallel_groups: 0,
+            parallel_transactions: 0,
             every,
             interval,
             dirty_since,
@@ -153,7 +157,7 @@ impl Cluster {
         self.last.as_ref().map_or(0, |r| r.epoch)
     }
 
-    // Workers only evaluate one commit at a time. Reuse their current filter
+    // All partitions in a dispatch share one filter. Reuse their current filter
     // when possible and switch it before a different session's commit.
     fn filter(&mut self, names: &Option<Vec<String>>) -> Result<()> {
         if self.subscriptions != *names {
@@ -184,7 +188,11 @@ impl Cluster {
         if session.network {
             self.filter(&session.subscriptions)?;
         }
-        let mut reply = apply(&mut self.peers, &mut self.schema, &changes)?;
+        let reply = apply(&mut self.peers, &mut self.schema, &changes)?;
+        self.publish(epoch, changes, reply)
+    }
+
+    fn publish(&mut self, epoch: u64, changes: Vec<String>, mut reply: Value) -> Result<Value> {
         reply["epoch"] = json!(epoch);
         let record = Record {
             epoch,
@@ -203,6 +211,66 @@ impl Cluster {
             }
         }
         Ok(result)
+    }
+
+    /// Experiment: combine disjoint work for the worker phases only.
+    /// Any rejection before Commit leaves the queue intact for serial retry.
+    pub fn try_disjoint<'a>(
+        &mut self,
+        candidates: impl Iterator<Item = (&'a str, &'a Session)>,
+    ) -> io::Result<Vec<Value>> {
+        if self.halted {
+            return Ok(vec![]);
+        }
+        let first = self.epoch();
+        let mut limit = u64::MAX - first;
+        if let Some(store) = &self.store {
+            if self.every > 0 {
+                // Never let a snapshot contain the effects of a later epoch.
+                let remaining = self.every.saturating_sub(first - store.snapshot());
+                limit = limit.min(remaining);
+            }
+        }
+        if limit < 2 {
+            return Ok(vec![]);
+        }
+
+        let Plan {
+            transactions,
+            requests,
+        } = plan(
+            candidates,
+            &self.peers.routing,
+            &self.schema,
+            &self.subscriptions,
+            limit,
+        );
+        if transactions.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut results = match dispatch(&mut self.peers, &requests) {
+            Ok(results) => results.into_iter(),
+            Err(Error::Rejected(_)) => return Ok(vec![]),
+            Err(Error::Fatal(e)) => return Err(e),
+        };
+        if transactions.len() > 1 {
+            self.parallel_groups += 1;
+            self.parallel_transactions += transactions.len() as u64;
+        }
+        let mut replies = Vec::with_capacity(transactions.len());
+        for (changes, n) in transactions {
+            let delta = merge_delta(results.by_ref().take(n))?;
+            let epoch = first + replies.len() as u64 + 1;
+            // Publication and retry metadata advance once per client.
+            replies.push(
+                self.publish(epoch, changes, delta)
+                    .map_err(|err| match err {
+                        Error::Fatal(e) => e,
+                        Error::Rejected(s) => io::Error::other(s),
+                    })?,
+            );
+        }
+        Ok(replies)
     }
 
     pub fn wait_time(&self) -> Option<Duration> {
@@ -373,6 +441,7 @@ impl Cluster {
         if let Some(session) = status {
             return Ok(json!({"epoch":self.epoch(), "shards":shards,
                 "placement":self.peers.owners(), "worker_rows":worker_rows,
+                "parallel_groups":self.parallel_groups,"parallel_transactions":self.parallel_transactions,
                 "shared_partitions":self.peers.routing.shared,
                 "dedicated_keys":self.peers.routing.keys(),
                 "dedication_pending":self.store.as_ref().is_some_and(|s| s.keys() != self.peers.routing.keys()),
@@ -500,15 +569,84 @@ fn row_count(response: &Value) -> u64 {
 
 fn apply(peers: &mut Fleet, schema: &mut Schema, changes: &[String]) -> Result<Value> {
     let mut next = schema.clone();
-    let mut partitions = vec![Vec::new(); peers.len()];
+    let active = prepare(&peers.routing, &mut next, changes, false)?;
+    let result = merge_delta(dispatch(peers, &active)?.into_iter())?;
+    *schema = next;
+    Ok(result)
+}
+
+struct Plan {
+    // Original changes for the journal and number of consecutive replies.
+    transactions: Vec<(Vec<String>, usize)>,
+    requests: Vec<(usize, Request)>,
+}
+
+fn plan<'a>(
+    candidates: impl Iterator<Item = (&'a str, &'a Session)>,
+    routing: &Routing,
+    known: &Schema,
+    subscriptions: &Option<Vec<String>>,
+    limit: u64,
+) -> Plan {
+    let mut transactions = Vec::new();
+    let mut requests = Vec::new();
+    let mut seen = vec![false; routing.len()];
+    let mut bytes = 0;
+    let mut schema = known.clone();
+    for (line, session) in candidates {
+        bytes += line.len();
+        if bytes > MAX_INPUT
+            || session.in_transaction()
+            || session.subscriptions != *subscriptions
+            || !line.trim_start().starts_with('[')
+        {
+            break;
+        }
+        let Ok(changes) = serde_json::from_str::<Vec<String>>(line) else {
+            break;
+        };
+        let Ok(active) = prepare(routing, &mut schema, &changes, true) else {
+            break;
+        };
+        if active.is_empty()
+            || schema.len() != known.len()
+            || active.iter().any(|(id, _)| seen[*id])
+        {
+            break;
+        }
+        for (id, _) in &active {
+            seen[*id] = true;
+        }
+        transactions.push((changes, active.len()));
+        requests.extend(active);
+        if transactions.len() as u64 == limit || requests.len() == routing.len() {
+            break;
+        }
+    }
+
+    Plan {
+        transactions,
+        requests,
+    }
+}
+
+fn prepare(
+    routing: &Routing,
+    next: &mut Schema,
+    changes: &[String],
+    facts_only: bool,
+) -> Result<Vec<(usize, Request)>> {
+    let mut partitions = vec![Vec::new(); routing.len()];
     for line in changes {
         let line = line.trim();
         let sign = if line.starts_with('-') { '-' } else { '+' };
         let body = line.strip_prefix(['+', '-']).unwrap_or(line);
-        let target = placement::route(body, false, &mut next, &peers.routing)?;
+        let target = placement::route(body, false, next, routing)?;
         let statement = format!("{sign}{body}");
         if let Some(i) = target {
             partitions[i].push(statement);
+        } else if facts_only {
+            return Err("rule change requires serial dispatch".to_owned().into());
         } else {
             for batch in &mut partitions {
                 batch.push(statement.clone());
@@ -521,6 +659,10 @@ fn apply(peers: &mut Fleet, schema: &mut Schema, changes: &[String]) -> Result<V
         .filter(|(_, batch)| !batch.is_empty())
         .map(|(id, batch)| (id, Request::Stage(batch)))
         .collect();
+    Ok(active)
+}
+
+fn dispatch(peers: &mut Fleet, active: &[(usize, Request)]) -> Result<Vec<Reply>> {
     let staged = peers.batch(active.iter().map(|(id, req)| (*id, req)))?;
     if let Err(err) = replies(staged) {
         for reply in peers.batch(active.iter().map(|(id, _)| (*id, &Request::Abort)))? {
@@ -528,9 +670,13 @@ fn apply(peers: &mut Fleet, schema: &mut Schema, changes: &[String]) -> Result<V
         }
         return Err(err);
     }
-    let merge = active.len() > 1;
+    Ok(peers.batch(active.iter().map(|(id, _)| (*id, &Request::Commit)))?)
+}
+
+fn merge_delta(replies: impl ExactSizeIterator<Item = Reply>) -> io::Result<Value> {
+    let merge = replies.len() > 1;
     let mut result = json!({"added":[], "removed":[]});
-    for reply in peers.batch(active.iter().map(|(id, _)| (*id, &Request::Commit)))? {
+    for reply in replies {
         let mut delta = reply.map_err(io::Error::other)?;
         for key in ["added", "removed"] {
             result[key]
@@ -557,6 +703,75 @@ fn apply(peers: &mut Fleet, schema: &mut Schema, changes: &[String]) -> Result<V
                 });
         }
     }
-    *schema = next;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_at_first_conflicting_partition_or_checkpoint() {
+        let routing = Routing::new(4, &[json!(10)]).unwrap();
+        let known = Schema::from([("T".into(), 2)]);
+        let session = Session::network();
+        let inputs = [
+            r#"["T(0,1)","T(10,2)","-T(0,1)"]"#,
+            r#"["T(1,3)"]"#,
+            r#"["T(2,4)","T(4,5)"]"#,
+            r#"["T(3,6)"]"#,
+        ];
+        assert_eq!(routing.partition("4"), routing.partition("0"));
+        let batch = |limit| {
+            plan(
+                inputs.into_iter().map(|line| (line, &session)),
+                &routing,
+                &known,
+                &None,
+                limit,
+            )
+        };
+        let group = batch(8);
+        assert_eq!(group.transactions.len(), 2);
+        assert_eq!(group.requests.len(), 3);
+        assert_eq!(group.transactions[0].1, 2);
+        assert!(matches!(&group.requests[0].1, Request::Stage(changes)
+            if changes == &["+T(0,1)", "-T(0,1)"]));
+        assert_eq!(batch(1).transactions.len(), 1);
+    }
+
+    #[test]
+    fn never_include_or_skip_a_barrier() {
+        let routing = Routing::new(4, &[]).unwrap();
+        let known = Schema::from([("T".into(), 2)]);
+        let session = Session::network();
+        let filtered = Session {
+            subscriptions: Some(vec![]),
+            ..Session::network()
+        };
+        let open = Session {
+            pending: Some(vec![]),
+            ..Session::network()
+        };
+        for (line, client) in [
+            ("status", &session),
+            ("[]", &session),
+            ("[invalid", &session),
+            (r#"["T(1)"]"#, &session),
+            (r#"["New(1,1)"]"#, &session),
+            (r#"["T(t,x) :- T(t,x)"]"#, &session),
+            (r#"["T(1,1)"]"#, &filtered),
+            (r#"["T(1,1)"]"#, &open),
+            (r#"{"epoch":2,"changes":["T(1,1)"]}"#, &session),
+        ] {
+            let inputs = [
+                (r#"["T(0,1)"]"#, &session),
+                (line, client),
+                (r#"["T(2,1)"]"#, &session),
+            ];
+            let group = plan(inputs.into_iter(), &routing, &known, &None, 8);
+            assert_eq!(group.transactions.len(), 1, "{line}");
+            assert_eq!(group.requests.len(), 1, "{line}");
+        }
+    }
 }

@@ -18,7 +18,7 @@ use store::{Durability, Store};
 
 const HELP: &str = "Usage: mud-cluster [--workers N | --ssh HOST ...] [--partitions N] [--dedicate JSON] [--placement JSON]
        [--state DIR|s3://BUCKET/PREFIX] [--state-adapter PROGRAM]
-       [--serve IP:PORT]
+       [--serve IP:PORT [--experimental-disjoint]]
        [--durability journal|checkpoint] [--checkpoint-every N] [--checkpoint-interval SECONDS]
        mud-cluster worker   (private stdin/stdout worker protocol)
 
@@ -48,6 +48,7 @@ fn run() -> io::Result<()> {
     if args.peek().is_some_and(|s| s == "worker") && args.len() == 1 {
         return mud_cluster_worker::run(io::stdin().lock(), io::stdout().lock());
     }
+    let mut disjoint = false;
     let mut address = None;
     let mut count = None;
     let mut partitions = None;
@@ -75,6 +76,7 @@ fn run() -> io::Result<()> {
             "--debug" | "--debug-write" if debug.is_none() => {
                 debug = Some(arg == "--debug-write");
             }
+            "--experimental-disjoint" if !disjoint => disjoint = true,
             "--serve" if address.is_none() => {
                 address = Some(
                     args.next()
@@ -151,6 +153,9 @@ fn run() -> io::Result<()> {
             _ => return Err(io::Error::other(HELP)),
         }
     }
+    if disjoint && address.is_none() {
+        return Err(io::Error::other("--experimental-disjoint requires --serve"));
+    }
     if address.is_some() && debug.is_some() {
         return Err(io::Error::other(
             "--serve already supports mud --connect, omit debug flags",
@@ -220,7 +225,7 @@ fn run() -> io::Result<()> {
             Error::Rejected(msg) => io::Error::other(format!("replay failed: {msg}")),
         })?;
     if server.is_some() || debug.is_some() || !interval.is_zero() {
-        return serve(cluster, debug, server);
+        return serve(cluster, debug, server, disjoint);
     }
     let mut session = Session::default();
     let mut input = io::stdin().lock();
@@ -255,6 +260,7 @@ fn serve(
     mut cluster: Cluster,
     debug: Option<bool>,
     server: Option<server::Server>,
+    disjoint: bool,
 ) -> io::Result<()> {
     let (send, events) = sync_channel(0);
     #[cfg(feature = "debug-server")]
@@ -279,14 +285,16 @@ fn serve(
         });
     }
     let mut host = Session::default();
+    let mut waiting = std::collections::VecDeque::new();
     let mut output = io::stdout().lock();
     loop {
-        let event = match cluster.wait_time() {
+        let mut event = match cluster.wait_time() {
             // Check the deadline even when stdin is continuously ready.
             Some(wait) if wait.is_zero() => {
                 cluster.checkpoint()?;
                 continue;
             }
+            _ if !waiting.is_empty() => waiting.pop_front().unwrap(),
             Some(wait) => match events.recv_timeout(wait) {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -297,6 +305,39 @@ fn serve(
                 Err(_) => break,
             },
         };
+        // Take only events already waiting. A read or control command is
+        // a barrier. Never wait to fill a group or skip an earlier request.
+        if disjoint
+            && matches!(&event, Event::Client(line, ..) if line.trim_start().starts_with('['))
+        {
+            waiting.push_front(event);
+            while waiting.len() < 16 {
+                let Ok(next) = events.try_recv() else { break };
+                let barrier =
+                    !matches!(&next, Event::Client(line, ..) if line.trim_start().starts_with('['));
+                waiting.push_back(next);
+                if barrier {
+                    break;
+                }
+            }
+            if waiting.len() > 1 {
+                let candidates = waiting.iter().map_while(|event| match event {
+                    Event::Client(line, session, _) => Some((line.as_str(), session)),
+                    _ => None,
+                });
+                let responses = cluster.try_disjoint(candidates)?;
+                if !responses.is_empty() {
+                    for value in responses {
+                        let Some(Event::Client(_, session, reply)) = waiting.pop_front() else {
+                            unreachable!()
+                        };
+                        let _ = reply.send((session, value));
+                    }
+                    continue;
+                }
+            }
+            event = waiting.pop_front().unwrap();
+        }
         match event {
             Event::Client(line, mut session, reply) => {
                 let value = respond(&mut cluster, &mut session, &line)?;

@@ -115,11 +115,13 @@ with connect(7432, os.environ["MUD_CLUSTER_TOKEN"]) as call:
 
 ### Ordering and recovery
 
-- Every connection has a private transaction buffer. Other clients can commit during a `begin` block. Reads see the latest committed state, including other writers' commits, and exclude staged edits. The coordinator executes one command at a time and assigns one global epoch per successful commit. A long query or checkpoint delays other requests.
+- Every connection has a private transaction buffer. Other clients can commit during a `begin` block. Reads see the latest committed state, including other writers' commits, and exclude staged edits. By default the coordinator executes one command at a time and assigns one global epoch per successful commit. A long query or checkpoint delays other requests.
 - A JSON array of signed or unsigned change strings is a single atomic server batch. This lets independent writers commit without guessing the next epoch. Unnumbered changes have no retry guarantee. A disconnected client loses staged edits. A submitted commit may still succeed if the connection drops before its reply.
 - The original numbered batch format is for one sequenced producer. Exact retries of the latest epoch return the **original** reply, including its original filter. A later commit by any writer replaces the retry record. Use a read token for observers.
 - `subscribe` filters only that connection's own commit replies. New connections receive all their own changes by default. No unsolicited notifications are sent. Reads always see all tables. Use `status` to inspect the shared epochs and the calling session's transaction state.
 - Timed checkpoints continue with zero clients. `halt` invalidates all earlier open transactions. For a planned stop with persistent state, pause producers, send `halt`, then `checkpoint`, wait for success and send `shutdown` as a writer. Shutdown does not save implicitly. It closes the coordinator and other sessions. A worker or storage failure still stops the whole coordinator to prevent partial results.
+
+For independent writers, the optional [disjoint transaction experiment](DISJOINT.md) lets workers process concurrent batches on separate partitions. Add `--experimental-disjoint` to `--serve` to try it.
 
 See [scaling measurements](SCALING.md) for a multi-writer benchmark with local and SSH workers.
 

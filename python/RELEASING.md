@@ -1,8 +1,8 @@
 # Releasing resinten-mud
 
 The [Python package workflow](https://github.com/resinten/mud-engine/actions/workflows/python.yml)
-builds binary wheels and a source distribution. Normal pushes, pull requests
-and manual runs with an empty version only build and test. Download and
+builds binary wheels and a source distribution. Relevant pull requests, changes to
+`main`, tag pushes and manual runs with an empty version only build and test. Download and
 extract the **python-dist** artifact. From that folder install the wheel with
 
 ```sh

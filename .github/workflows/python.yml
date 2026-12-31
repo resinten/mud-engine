@@ -1,13 +1,32 @@
 name: Python package
 on:
   push:
+    branches: [main]
+    tags: ['**']
+    paths: &inputs
+      - '.github/workflows/python.yml'
+      - 'src/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - '.cargo/**'
+      - 'rust-toolchain*'
+      - 'python/**'
+      - 'pyproject.toml'
+      - 'README.md'
+      - 'benches/**'
   pull_request:
+    paths: *inputs
   workflow_dispatch:
     inputs:
       publish_version:
         description: 'Leave empty to build only. Enter the exact version to publish publicly to PyPI from main.'
         type: string
         required: false
+
+# Supersede stale PR and main builds without interrupting tags or manual runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'workflow_dispatch' || github.ref_type == 'tag') && github.run_id || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

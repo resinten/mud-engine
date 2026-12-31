@@ -3,6 +3,7 @@ mod cluster;
 mod debug;
 mod peer;
 mod placement;
+mod server;
 mod store;
 
 use cluster::{Cluster, Error, Session};
@@ -17,11 +18,15 @@ use store::{Durability, Store};
 
 const HELP: &str = "Usage: mud-cluster [--workers N | --ssh HOST ...] [--partitions N] [--dedicate JSON] [--placement JSON]
        [--state DIR|s3://BUCKET/PREFIX] [--state-adapter PROGRAM]
+       [--serve IP:PORT]
        [--durability journal|checkpoint] [--checkpoint-every N] [--checkpoint-interval SECONDS]
        mud-cluster worker   (private stdin/stdout worker protocol)
 
 Starts two local workers by default. No configuration, listener or persistent
-state is required. Repeat --ssh HOST once per remote worker.
+state is required. --serve runs independently of stdin. Set MUD_CLUSTER_TOKEN
+to 32 random hexadecimal digits and optionally MUD_CLUSTER_READ_TOKEN.
+TCP is plaintext. Use loopback with an SSH tunnel on untrusted networks.
+Repeat --ssh HOST once per remote worker.
 --partitions sets the shared hash count (default one per worker).
 --dedicate adds a JSON list of keys, each with its own extra partition.
 --placement takes a JSON array of worker IDs, shared then dedicated.
@@ -43,6 +48,7 @@ fn run() -> io::Result<()> {
     if args.peek().is_some_and(|s| s == "worker") && args.len() == 1 {
         return mud_cluster_worker::run(io::stdin().lock(), io::stdout().lock());
     }
+    let mut address = None;
     let mut count = None;
     let mut partitions = None;
     let mut dedicated: Option<Vec<Value>> = None;
@@ -68,6 +74,13 @@ fn run() -> io::Result<()> {
             #[cfg(feature = "debug-server")]
             "--debug" | "--debug-write" if debug.is_none() => {
                 debug = Some(arg == "--debug-write");
+            }
+            "--serve" if address.is_none() => {
+                address = Some(
+                    args.next()
+                        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                        .ok_or_else(|| io::Error::other("expected --serve IP:PORT"))?,
+                );
             }
             "--workers" if count.is_none() && hosts.is_empty() => {
                 count = Some(
@@ -138,6 +151,12 @@ fn run() -> io::Result<()> {
             _ => return Err(io::Error::other(HELP)),
         }
     }
+    if address.is_some() && debug.is_some() {
+        return Err(io::Error::other(
+            "--serve already supports mud --connect, omit debug flags",
+        ));
+    }
+    let server = address.map(server::Server::bind).transpose()?;
     let n = count.unwrap_or(if hosts.is_empty() { 2 } else { hosts.len() });
     if !(1..=256).contains(&n) {
         return Err(io::Error::other("expected 1 to 256 workers"));
@@ -200,8 +219,8 @@ fn run() -> io::Result<()> {
             Error::Fatal(e) => e,
             Error::Rejected(msg) => io::Error::other(format!("replay failed: {msg}")),
         })?;
-    if debug.is_some() || !interval.is_zero() {
-        return serve(cluster, debug);
+    if server.is_some() || debug.is_some() || !interval.is_zero() {
+        return serve(cluster, debug, server);
     }
     let mut session = Session::default();
     let mut input = io::stdin().lock();
@@ -216,6 +235,12 @@ fn run() -> io::Result<()> {
 
 enum Event {
     Input(io::Result<String>),
+    Client(
+        String,
+        Session,
+        std::sync::mpsc::SyncSender<(Session, Value)>,
+    ),
+    Shutdown(std::net::TcpStream),
     #[cfg(feature = "debug-server")]
     Console(
         String,
@@ -226,7 +251,11 @@ enum Event {
 
 // One serialized event loop for timers, stdin and the optional debugger.
 // There is no reader thread on the ordinary untimed stdin path.
-fn serve(mut cluster: Cluster, debug: Option<bool>) -> io::Result<()> {
+fn serve(
+    mut cluster: Cluster,
+    debug: Option<bool>,
+    server: Option<server::Server>,
+) -> io::Result<()> {
     let (send, events) = sync_channel(0);
     #[cfg(feature = "debug-server")]
     if let Some(writable) = debug {
@@ -234,17 +263,21 @@ fn serve(mut cluster: Cluster, debug: Option<bool>) -> io::Result<()> {
     }
     #[cfg(not(feature = "debug-server"))]
     let _ = debug;
-    std::thread::spawn(move || {
-        let mut input = io::stdin().lock();
-        loop {
-            let mut line = String::new();
-            let command = read_command(&mut input, &mut line).map(|_| line);
-            let done = command.as_ref().map_or(true, String::is_empty);
-            if send.send(Event::Input(command)).is_err() || done {
-                break;
+    if let Some(server) = server {
+        server.listen(send)?;
+    } else {
+        std::thread::spawn(move || {
+            let mut input = io::stdin().lock();
+            loop {
+                let mut line = String::new();
+                let command = read_command(&mut input, &mut line).map(|_| line);
+                let done = command.as_ref().map_or(true, String::is_empty);
+                if send.send(Event::Input(command)).is_err() || done {
+                    break;
+                }
             }
-        }
-    });
+        });
+    }
     let mut host = Session::default();
     let mut output = io::stdout().lock();
     loop {
@@ -265,6 +298,14 @@ fn serve(mut cluster: Cluster, debug: Option<bool>) -> io::Result<()> {
             },
         };
         match event {
+            Event::Client(line, mut session, reply) => {
+                let value = respond(&mut cluster, &mut session, &line)?;
+                let _ = reply.send((session, value));
+            }
+            Event::Shutdown(mut socket) => {
+                drop(cluster);
+                return write_reply(&mut socket, &json!({"shutdown":true}));
+            }
             Event::Input(line) => {
                 let line = line?;
                 if line.is_empty() {

@@ -6,7 +6,6 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::thread;
-use std::time::{Duration, Instant};
 
 pub(super) fn listen(console: SyncSender<Event>, writable: bool) -> io::Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -36,23 +35,9 @@ pub(super) fn listen(console: SyncSender<Event>, writable: bool) -> io::Result<(
 }
 
 fn client(mut socket: TcpStream, token: &str, events: SyncSender<Event>) -> io::Result<()> {
-    socket.set_nodelay(true)?;
-    socket.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut login = [0u8; 33];
-    let mut filled = 0;
-    while filled < login.len() {
-        socket.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
-        let count = socket.read(&mut login[filled..])?;
-        if count == 0 {
-            return Ok(());
-        }
-        filled += count;
-    }
-    if login[..32] != *token.as_bytes() || login[32] != b'\n' {
+    if super::server::login(&mut socket)? != token.as_bytes() {
         return Ok(());
     }
-    socket.set_read_timeout(None)?;
     write_reply(&mut socket, &json!({"connected":true}))?;
     let mut input = BufReader::new(socket);
     let mut session = Session::default();
@@ -83,7 +68,7 @@ pub(super) fn command(
     writable: bool,
 ) -> io::Result<Value> {
     let verb = line.split_whitespace().next().unwrap_or("");
-    let read = line.starts_with('?') || line == "status" || matches!(verb, "tables" | "rules");
+    let read = super::server::inspection(line);
     let denied = if !read && !writable {
         Some("read-only console, use --debug-write for editing")
     } else if line.starts_with('{') || matches!(verb, "subscribe" | "save" | "load" | "verify") {

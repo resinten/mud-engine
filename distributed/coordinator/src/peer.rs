@@ -1,4 +1,5 @@
 //! One ordered, exclusive session per worker. No shared server or listener.
+use crate::placement::Routing;
 use mud_cluster_protocol::{receive, send, transfer, Reply, Request, VERSION};
 use std::fs::File;
 use std::io::{self, BufReader};
@@ -94,11 +95,16 @@ impl Drop for Peer {
 pub struct Fleet {
     workers: Vec<Peer>,
     owners: Vec<usize>,
+    pub routing: Routing,
 }
 
 impl Fleet {
-    pub fn new(workers: Vec<Peer>, owners: Vec<usize>) -> io::Result<Self> {
-        let mut fleet = Self { workers, owners };
+    pub fn new(workers: Vec<Peer>, owners: Vec<usize>, routing: Routing) -> io::Result<Self> {
+        let mut fleet = Self {
+            workers,
+            owners,
+            routing,
+        };
         fleet.validate(&fleet.owners).map_err(io::Error::other)?;
         for reply in fleet.round(&Request::Create)? {
             reply.map_err(io::Error::other)?;
@@ -117,10 +123,10 @@ impl Fleet {
     }
 
     pub fn validate(&self, plan: &[usize]) -> Result<(), String> {
-        if plan.len() != self.len() || plan.iter().any(|&w| w >= self.count()) {
+        if plan.len() != self.routing.len() || plan.iter().any(|&w| w >= self.count()) {
             return Err(format!(
                 "expected {} worker IDs in 0..{}",
-                self.len(),
+                self.routing.len(),
                 self.count()
             ));
         }
@@ -171,6 +177,20 @@ impl Fleet {
 
     pub fn import(&mut self, id: usize, file: &mut File) -> io::Result<()> {
         self.workers[self.owners[id]].import(id, file)
+    }
+
+    // A new dedicated partition starts on the worker that already holds its
+    // rows. Import the smaller shared parent first to free space for it.
+    pub fn promote(&mut self, routing: Routing) -> io::Result<Vec<usize>> {
+        let mut affected = std::collections::BTreeSet::new();
+        for id in self.len()..routing.len() {
+            let parent = routing.parent(id, &self.routing);
+            self.owners.push(self.owners[parent]);
+            self.one(id, &Request::Create)?.map_err(io::Error::other)?;
+            affected.extend([parent, id]);
+        }
+        self.routing = routing;
+        Ok(affected.into_iter().collect())
     }
 
     // Caller has verified a durable checkpoint at the live epoch. Release

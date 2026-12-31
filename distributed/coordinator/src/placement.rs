@@ -1,6 +1,7 @@
 //! Conservative placement check for the keyed subset of MUD Datalog.
 //! The engine remains responsible for rule safety and evaluation.
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub type Schema = BTreeMap<String, usize>;
 
@@ -17,6 +18,75 @@ pub fn owner(value: &str, partitions: usize) -> usize {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
     });
     (hash % partitions as u64) as usize
+}
+
+/// Shared IDs come first. Dedicated keys append in manifest order, so adding
+/// one never rehashes unrelated data. Wire literals are canonical JSON.
+#[derive(Clone)]
+pub struct Routing {
+    pub shared: usize,
+    keys: Vec<Value>,
+    lookup: HashMap<String, usize>,
+}
+
+impl Routing {
+    pub fn new(shared: usize, keys: &[Value]) -> Result<Self, String> {
+        if !(1..=256).contains(&shared) {
+            return Err("expected 1 to 256 shared partitions".into());
+        }
+        let mut routing = Self {
+            shared,
+            keys: vec![],
+            lookup: HashMap::new(),
+        };
+        routing.extend(keys)?;
+        Ok(routing)
+    }
+
+    /// Accept previously saved keys again at startup, without renumbering.
+    pub fn extend(&mut self, keys: &[Value]) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        for key in keys {
+            if !key.is_string() && key.as_i64().is_none() {
+                return Err("dedicated keys must be strings or signed 64-bit integers".into());
+            }
+            let literal = key.to_string();
+            if !seen.insert(literal.clone()) {
+                return Err("duplicate dedicated key".into());
+            }
+            if !self.lookup.contains_key(&literal) {
+                if self.keys.len() >= 256 {
+                    return Err("at most 256 dedicated keys".into());
+                }
+                self.lookup.insert(literal, self.len());
+                self.keys.push(key.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn keys(&self) -> &[Value] {
+        &self.keys
+    }
+    pub fn len(&self) -> usize {
+        self.shared + self.keys.len()
+    }
+    pub fn partition(&self, literal: &str) -> usize {
+        self.lookup
+            .get(literal)
+            .copied()
+            .unwrap_or_else(|| owner(literal, self.shared))
+    }
+
+    /// Expansion requires a multiple of the old shared count and an
+    /// append-only list of dedicated keys. Each child has exactly one source.
+    pub fn parent(&self, id: usize, previous: &Routing) -> usize {
+        if id < self.shared {
+            id % previous.shared
+        } else {
+            previous.partition(&self.keys[id - self.shared].to_string())
+        }
+    }
 }
 
 struct Cursor<'a>(&'a str);
@@ -101,7 +171,7 @@ pub fn route(
     body: &str,
     query: bool,
     schema: &mut Schema,
-    partitions: usize,
+    routing: &Routing,
 ) -> Result<Option<usize>, String> {
     let mut p = Cursor(body);
     let first = p.atom(schema)?;
@@ -124,7 +194,7 @@ pub fn route(
     }
     match first {
         _ if rule => Ok(None), // replicate definitions, even literal-key rules
-        Key::Literal(value) => Ok(Some(owner(&value, partitions))),
+        Key::Literal(value) => Ok(Some(routing.partition(&value))),
         Key::Variable(_) if query => Ok(None),
         _ => Err("facts require a quoted string or integer partition key".into()),
     }
@@ -143,7 +213,13 @@ fn version_one_shard_assignments_are_stable() {
     ] {
         let statement = format!("At({key},2)");
         assert_eq!(
-            route(&statement, false, &mut Schema::new(), 97).unwrap(),
+            route(
+                &statement,
+                false,
+                &mut Schema::new(),
+                &Routing::new(97, &[]).unwrap()
+            )
+            .unwrap(),
             Some(shard)
         );
     }

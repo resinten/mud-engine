@@ -2,7 +2,7 @@
 //! Keeping the new modulus a multiple of the old one gives each new shard
 //! exactly one parent. No merging, full-engine decode or rule evaluation is
 //! needed on the coordinator. The worker still validates the resulting file.
-use crate::{peer::Fleet, placement::owner};
+use crate::{peer::Fleet, placement::Routing};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
@@ -56,8 +56,8 @@ struct Child {
 pub(super) fn restore(
     file: File,
     parent: usize,
-    old: usize,
-    wanted: &[bool],
+    previous: &Routing,
+    selected: impl Iterator<Item = usize>,
     fleet: &mut Fleet,
 ) -> io::Result<()> {
     let mut input = Input {
@@ -71,8 +71,8 @@ pub(super) fn restore(
     }
     let tables = input.number()?;
     let mut children = Vec::new();
-    let mut slots = vec![None; wanted.len()];
-    for id in (parent..wanted.len()).step_by(old).filter(|&id| wanted[id]) {
+    let mut slots = vec![None; fleet.len()];
+    for id in selected {
         let mut out = BufWriter::new(tempfile::tempfile()?);
         out.write_all(&header)?;
         out.write_all(&tables.to_le_bytes())?;
@@ -106,8 +106,8 @@ pub(super) fn restore(
             input.bytes(&mut asserted)?;
             input.field(&mut field)?;
             let key = std::str::from_utf8(&field[4..]).map_err(io::Error::other)?;
-            let id = owner(key, wanted.len());
-            if id % old != parent {
+            let id = fleet.routing.partition(key);
+            if previous.partition(key) != parent {
                 return Err(io::Error::other("row belongs to a different partition"));
             }
             // Copy both asserted and derived tuples with the original flag.

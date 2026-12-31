@@ -4,7 +4,7 @@
 mod backend;
 mod split;
 
-use crate::peer::Fleet;
+use crate::{peer::Fleet, placement::Routing};
 use backend::Backend;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -15,7 +15,15 @@ use std::io::{self, Read, Seek, Write};
 use std::path::PathBuf;
 
 // Independent of the private worker wire protocol.
-const VERSION: u32 = 1;
+fn version(keys: &[Value]) -> u32 {
+    // Pre-hybrid coordinators must reject a hybrid manifest, even if the
+    // snapshot still contains only shared partitions.
+    if keys.is_empty() {
+        1
+    } else {
+        2
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -37,6 +45,12 @@ struct Head {
     // Version 1 called the logical partition count "workers".
     #[serde(rename = "workers")]
     partitions: usize,
+    // The first snapshot_dedicated keys already have their own objects.
+    // New keys may be published independently at the same checkpoint epoch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dedicated: Vec<Value>,
+    #[serde(default)]
+    snapshot_dedicated: usize,
     epoch: u64,
     snapshot: u64,
     checksums: Vec<u32>,
@@ -53,7 +67,9 @@ struct Head {
 
 impl Head {
     fn validate(&self, partitions: usize, expand: bool, writer: &str) -> io::Result<()> {
-        if self.version != VERSION
+        if self.version != version(&self.dedicated)
+            || self.snapshot_dedicated > self.dedicated.len()
+            || (self.snapshot == 0 && self.snapshot_dedicated != 0)
             || !(1..=256).contains(&self.partitions)
             || (self.partitions != partitions
                 && (!expand || !partitions.is_multiple_of(self.partitions)))
@@ -63,7 +79,7 @@ impl Head {
                 != if self.snapshot == 0 {
                     0
                 } else {
-                    self.partitions
+                    self.partitions + self.snapshot_dedicated
                 }
         {
             return Err(io::Error::other(
@@ -186,8 +202,10 @@ impl Store {
                     Durability::Checkpoint
                 },
                 rewinds: 0,
-                version: VERSION,
+                version: 1,
                 partitions,
+                dedicated: vec![],
+                snapshot_dedicated: 0,
                 epoch: 0,
                 snapshot: 0,
                 checksums: vec![],
@@ -198,16 +216,29 @@ impl Store {
         };
         head.validate(partitions, expand, backend.writer())?;
         let durability = requested.unwrap_or(head.durability);
-        let mut store = Self {
+        Ok(Self {
             backend,
             head,
             durability,
             initialized,
-        };
-        if durability == Durability::Journal {
-            store.initialize()?;
+        })
+    }
+
+    pub fn keys(&self) -> &[Value] {
+        &self.head.dedicated
+    }
+
+    pub fn start(&mut self, routing: &Routing) -> io::Result<()> {
+        if !self.initialized && self.durability == Durability::Journal {
+            self.record_keys(routing);
+            self.initialize()?;
         }
-        Ok(store)
+        Ok(())
+    }
+
+    fn record_keys(&mut self, routing: &Routing) {
+        self.head.version = version(routing.keys());
+        self.head.dedicated = routing.keys().to_vec();
     }
 
     // On first publication reserve an empty generation before uploading
@@ -238,11 +269,14 @@ impl Store {
         Ok(record)
     }
 
-    pub fn publish(&mut self, record: &Record) -> io::Result<()> {
+    pub fn publish(&mut self, record: &Record, routing: &Routing) -> io::Result<()> {
         if self.durability == Durability::Checkpoint {
             return Ok(());
         }
         self.head.durability = self.durability;
+        if self.keys().len() != routing.keys().len() {
+            self.record_keys(routing);
+        }
         let writer = self.backend.writer();
         if !writer.is_empty()
             && self.head.writers.values().next_back().map(String::as_str) != Some(writer)
@@ -265,13 +299,25 @@ impl Store {
     }
 
     pub fn restore_selected(&mut self, peers: &mut Fleet, selected: &[usize]) -> io::Result<()> {
-        let old = self.head.partitions;
+        if selected.is_empty() || self.head.snapshot == 0 {
+            return Ok(());
+        }
+        let previous = Routing::new(
+            self.head.partitions,
+            &self.head.dedicated[..self.head.snapshot_dedicated],
+        )
+        .map_err(io::Error::other)?;
+        let mut children = vec![Vec::new(); previous.len()];
+        for id in 0..peers.len() {
+            children[peers.routing.parent(id, &previous)].push(id);
+        }
         let mut wanted = vec![false; peers.len()];
         for &id in selected {
             wanted[id] = true;
         }
         for (i, crc) in self.head.checksums.iter().enumerate() {
-            if !wanted.iter().skip(i).step_by(old).any(|&v| v) {
+            let targets = &children[i];
+            if !targets.iter().any(|&id| wanted[id]) {
                 continue;
             }
             let mut file = self.backend.get(&self.head.shard(i))?;
@@ -283,10 +329,13 @@ impl Store {
                     "checkpoint mismatch on shard {i}"
                 )));
             }
-            if old == peers.len() {
-                peers.import(i, &mut file)?;
+            // Even when only one child needs reloading, filter out rows
+            // belonging to its siblings before importing it.
+            if targets.len() == 1 {
+                peers.import(targets[0], &mut file)?;
             } else {
-                split::restore(file, i, old, &wanted, peers)?;
+                let selected = targets.iter().copied().filter(|&id| wanted[id]);
+                split::restore(file, i, &previous, selected, peers)?;
             }
         }
         Ok(())
@@ -295,6 +344,12 @@ impl Store {
     pub fn checkpoint(&mut self, peers: &mut Fleet, latest: &Record) -> io::Result<()> {
         let epoch = latest.epoch;
         if self.head.snapshot == epoch {
+            if self.keys() != peers.routing.keys() {
+                // Publish just the new routing map. The old shard objects
+                // remain immutable and are split on recovery until a new cut.
+                self.record_keys(&peers.routing);
+                write(self.backend.as_mut(), "CURRENT", &self.head)?;
+            }
             return Ok(());
         }
         self.initialize()?;
@@ -325,8 +380,10 @@ impl Store {
         let next = Head {
             durability: self.durability,
             rewinds: self.head.rewinds,
-            version: VERSION,
-            partitions: peers.len(),
+            version: version(peers.routing.keys()),
+            partitions: peers.routing.shared,
+            dedicated: peers.routing.keys().to_vec(),
+            snapshot_dedicated: peers.routing.keys().len(),
             epoch,
             snapshot: epoch,
             checksums,
@@ -365,8 +422,10 @@ impl Store {
                 .rewinds
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("rewind count exhausted"))?,
-            version: VERSION,
+            version: self.head.version,
             partitions: self.head.partitions,
+            dedicated: self.head.dedicated.clone(),
+            snapshot_dedicated: self.head.snapshot_dedicated,
             epoch: snapshot,
             snapshot,
             checksums: self.head.checksums.clone(),

@@ -27,7 +27,7 @@ Tom can take the torch in zone 0. Eve can take the key in zone 1. The second que
 
 Put the tenant, zone or other ownership key **first in every predicate**. Choose a key that keeps related facts together and distributes load evenly. Every key's facts, indexes and derived rows must fit on one worker. A single hot tenant can still overwhelm it.
 
-- Integers and quoted strings are distinct. Routing uses 64-bit FNV-1a over the UTF-8 bytes of the canonical JSON literal, modulo the logical partition count.
+- Integers and quoted strings are distinct. Dedicated keys go directly to their assigned partitions. All other keys use 64-bit FNV-1a over the UTF-8 bytes of the canonical JSON literal, modulo the shared partition count.
 - Each partition owns a separate MUD engine. A worker can hold several partitions. Facts go to one partition. Rule definitions go to every partition. Recursion within a key works, including removals.
 - Every predicate in a rule, including the head, or in a joined query must use the same first variable or the same literal. The coordinator rejects zero-argument predicates, cross-key joins and anonymous keys in joins. For example, `Connected(a,c) :- Edge(a,b), Edge(b,c)` needs data exchange. Use `Connected(t,a,c) :- Edge(t,a,b), Edge(t,b,c)` if the graph belongs to tenant `t`.
 - A bound key goes directly to one partition. An unbound key fans out to all partitions. The coordinator sorts and deduplicates the projected rows. `?Player(_,name)` can therefore return a name just once even if it appears in multiple zones.
@@ -45,6 +45,7 @@ Put the tenant, zone or other ownership key **first in every predicate**. Choose
 | `checkpoint` | Save a coordinated snapshot now when running with `--state`. |
 | `halt` | Pause writes and automatic checkpoints. Queries and explicit checkpoints remain available. |
 | `restore` or `restore 42` | While halted, discard changes since the latest complete checkpoint. The optional number checks its epoch. |
+| `promote ["big-store",42]` | While halted at a checkpoint, give each listed ownership key its own partition. Send `checkpoint` again to persist the key list. |
 | `rebalance` or `rebalance [0,1,1,0]` | Redistribute partitions on the configured workers while halted at a checkpoint. |
 | `resume` | Allow writes and automatic checkpoints again. |
 
@@ -59,6 +60,12 @@ For repeatable ingestion, send JSON batches starting at epoch 1 on fresh state. 
 ```
 
 The last two requests return the same removal. Only an exact retry of the most recent epoch and ordered change strings returns its saved response. Gaps, older epochs and conflicting retries are rejected. Persist the source position and use the epoch to deduplicate output at the sink. A successful commit in MUD alone cannot guarantee exactly-once delivery to another system.
+
+## Who connects to the coordinator?
+
+One application owns the coordinator process through stdin/stdout. It can send every normal query and control command on that stream. It also owns subscriptions, numbered batches and the corresponding replies. Closing stdin stops the cluster. The standard executable has no application socket for a second producer.
+
+The development console adds a separate authenticated session for inspecting the same committed state while the application keeps its stream. An operator can query a view without consuming the producer's next reply. The coordinator executes one command at a time, so a long console query can delay ingestion. The console receives its own replies and does not mirror the producer's change stream.
 
 ## Attach a live console
 
@@ -79,7 +86,7 @@ The coordinator prints one JSON line on **stderr** with the assigned port, a fre
 The stock client displays “Attached to game”. You are connected to the coordinator and can inspect all shards. Try `status`, `tables`, `rules Can` or `?Player(zone,name)`. Type `:quit` to detach. For scripts, use `mud --connect PORT --json` with `MUD_DEBUG_TOKEN` set privately.
 
 - **`--debug`** allows inspection only. Choose it when an application owns the sequence of numbered batches.
-- **`--debug-write`** also allows fact and rule edits, transactions, `checkpoint`, `halt`, `restore`, `rebalance` and `resume`. Every console commit advances the shared epoch and replaces the previous retry record. Pause or coordinate numbered producers before editing. Only the console receives its commit response. The producer's subscription filter applies to the delta. Queries can still inspect every view.
+- **`--debug-write`** also allows fact and rule edits, transactions, `checkpoint`, `halt`, `restore`, `promote`, `rebalance` and `resume`. Every console commit advances the shared epoch and replaces the previous retry record. Pause or coordinate numbered producers before editing. Only the console receives its commit response. The producer's subscription filter applies to the delta. Queries can still inspect every view.
 - Stdin and the console stage separate batches. Reads see committed data. An open stdin transaction blocks console edits. Disconnecting drops uncommitted console changes. A command already submitted may finish after disconnect. Only stdin can change subscriptions or send numbered batches.
 - One authenticated client can connect at a time, on 127.0.0.1 only. For a remote coordinator, tunnel the port over SSH, for example `ssh -N -L 127.0.0.1:49152:127.0.0.1:49152 user@coordinator`, then connect locally. The console protocol by itself is unencrypted. Use trusted development environments and keep stderr out of shared logs.
 - The client accepts commands up to 64 KiB and times out after ten seconds without response data. Long queries and checkpoints block the coordinator. If the client disconnects, reconnect and inspect `status` before retrying. For long checkpoints use stdin.
@@ -134,9 +141,41 @@ To add hosts, pause the producer, send `halt` then `checkpoint`, wait for succes
 
 The four workers now own eight partitions each. Check `status` and resume the producer at the recovered epoch. You can shrink the pool the same way if the remaining VMs have enough memory. Substitute `--workers 4` for the SSH options to run four processes on one machine.
 
-- One worker process runs per SSH argument, in command-line order. The coordinator keeps the routing map. Each worker stores only its assigned engines. Worker count must be between 1 and the partition count. The maximum is 256 partitions. The default remains one partition per worker.
+- One worker process runs per SSH argument, in command-line order. The coordinator keeps the routing map. Each worker stores only its assigned engines. Choose 1–256 workers, up to the total number of partitions. The default remains one shared partition per worker. You can configure up to 256 shared partitions and 256 additional dedicated partitions.
 - Partition IDs are stable across pool changes. By default partition `i` lives on worker `i % worker_count`. To place four partitions explicitly across two workers, pass `--partitions 4 --placement '[0,0,1,1]'`. The JSON array maps each partition ID to a zero-based worker ID. An unused worker can serve as a spare.
 - To expand an older world with two partitions, explicitly pass `--partitions 32`. An increase must be an integer multiple of the saved count. The coordinator splits BinaryV1 snapshots one parent at a time through temporary files, routes each row by key, preserves asserted and derived support and replays any durable journal tail. No machine has to load the original parent into an engine. The new count becomes durable at the next checkpoint **after a new commit**. Until then, restarting with that count repeats the split. Reducing the number of partitions is unsupported.
+
+### Hybrid routing for skewed keys
+
+For 1,200 ownership keys where 19 account for most of the state, list the 19 known heavy keys in `--dedicate` and choose a shared pool for the remaining 1,181 keys. For example, 32 shared plus 19 dedicated gives 51 independently movable partitions. You can use far more ownership keys than partitions. Selection is explicit. The coordinator does not monitor key sizes or automatically promote keys.
+
+For a small example, give `"large-shop"` a partition on vm-a and put four shared partitions on vm-b.
+
+```sh
+./mud-cluster --state ./shop-state --ssh vm-a --ssh vm-b \
+  --partitions 4 --dedicate '["large-shop"]' --placement '[1,1,1,1,0]'
+```
+
+The first field of every fact is the ownership key. Strings and signed 64-bit integers are distinct, so `"42"` and `42` can each have a partition. A dedicated partition uses one independent engine. It may share a VM with other engines unless you assign it an exclusive worker as above. A subsequent automatic rebalance can change that placement.
+
+**Promote existing keys** by pausing producers, finishing open transactions and sending these commands one at a time. Check every reply.
+
+```text
+halt
+checkpoint
+promote ["second-shop",42]
+checkpoint
+rebalance
+status
+resume
+```
+
+The first checkpoint saves the current epoch. The coordinator streams each affected parent snapshot through temporary files and loads its smaller shared partition before the new dedicated partitions. They start on the same worker as their parent. The second checkpoint saves only routing metadata at that epoch. Use `rebalance` to redistribute the partitions or supply an explicit owner array. Promotion preserves the epoch, retry response, subscriptions and query results. It emits no deltas.
+
+- `status` shows `shared_partitions`, `dedicated_keys` and `dedication_pending`. Dedicated IDs start at the shared count, in saved key order. Increasing the shared count shifts the dedicated IDs. Check the owner array after a change.
+- Restart with the same shared count. Saved keys return automatically. Either `--dedicate` or `promote` can append more. Repeating a saved key is harmless. Duplicate entries within one request are rejected. Demotion is unsupported.
+- In checkpoint mode, promotion alone issues no writes. While `dedication_pending` is true, a restart can lose the new routing choice. Send `checkpoint` to publish it. Journal mode can also persist the choice on a subsequent commit. The first checkpoint at a newer epoch writes separate objects for the new partitions. Until then, recovery splits the saved parents again. Worker placement is always a launch setting.
+- Once a world saves dedicated keys, earlier coordinators reject its new manifest format. Back up existing state before upgrading. Keys are visible in `status` and the state manifest.
 
 ### Rebalance while running
 
@@ -193,7 +232,7 @@ resume
 
 ### Checkpoint publication
 
-1. The coordinator pauses command processing at the latest committed epoch. Repeating a checkpoint at that epoch is a no-op.
+1. The coordinator pauses command processing at the latest committed epoch. Repeating a checkpoint at that epoch is a no-op unless a new dedicated key list needs publication.
 2. Each partition in turn saves its complete local state. The coordinator streams and checksums each shard file, then syncs it locally or uploads it through the adapter. All workers stay at the same epoch throughout.
 3. After every shard succeeds, the coordinator atomically replaces `CURRENT`, then reclaims old snapshots and journal entries. It keeps the latest batch and response for retries. A success reply looks like `{"checkpoint":42,"ok":true}`.
 4. If a worker or disk operation fails before publication, restart uses the previous manifest and ignores incomplete files. Recovery verifies the selected snapshots and replays committed batches through the latest published epoch. External source offsets and sink acknowledgements remain the application's responsibility.

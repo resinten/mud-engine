@@ -589,3 +589,173 @@ fn invalid_layout_or_failed_move_cannot_publish_partial_state() {
     let mut c = Client::with_options(state, 2, &["--placement", "[1,0]"]);
     assert_eq!(c.call("?A(1)")["rows"], json!([{}]));
 }
+
+#[test]
+fn dedicated_keys_preserve_hash_placement_and_have_distinct_typed_ids() {
+    let mut c = Client::with_options(
+        None,
+        3,
+        &[
+            "--partitions",
+            "1",
+            "--dedicate",
+            r#"[1,"1","猫"]"#,
+            "--placement",
+            "[0,1,2,2]",
+        ],
+    );
+    let batch = json!({"epoch":1,"changes":[
+        "B(t,x) :- A(t,x)", "A(1,0)", r#"A("1",1)"#, r#"A("\u732b",2)"#,
+        "A(9,3)", "A(10,4)", "A(11,5)"
+    ]})
+    .to_string();
+    assert_eq!(c.call(&batch)["added"].as_array().unwrap().len(), 12);
+    let status = c.call("status");
+    assert_eq!(status["worker_rows"], json!([6, 2, 4]));
+    assert_eq!(status["dedicated_keys"], json!([1, "1", "猫"]));
+    assert_eq!(status["shared_partitions"], 1);
+    assert_eq!(c.call("?B(1,x)")["rows"], json!([{"x":0}]));
+    assert_eq!(c.call(r#"?B("1",x)"#)["rows"], json!([{"x":1}]));
+    assert_eq!(c.call(r#"?B("猫",x)"#)["rows"], json!([{"x":2}]));
+    assert_eq!(c.call("-A(1,0)")["removed"].as_array().unwrap().len(), 2);
+    assert_eq!(c.call("?B(t,x)")["rows"].as_array().unwrap().len(), 5);
+    assert!(c.call("promote [5]")["error"].is_string());
+    for invalid in [
+        "{}",
+        "[1.5]",
+        "[null]",
+        "[true]",
+        "[1,1]",
+        "[9223372036854775808]",
+    ] {
+        assert!(!binary()
+            .args(["--dedicate", invalid])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+}
+
+#[test]
+fn live_promotion_splits_one_parent_preserves_retry_and_reopens_without_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Some(dir.path());
+    let mut c = Client::with_options(state, 1, &["--durability", "checkpoint"]);
+    let batch = json!({"epoch":1,"changes":[
+        "B(t,x) :- A(t,x)", "A(1,0)", "A(1,1)", "A(2,0)", "A(3,1)", "B(1,0)"
+    ]})
+    .to_string();
+    let delta = c.call(&batch);
+    let rows = c.call("?B(t,x)");
+    assert!(c.call("promote [1]")["error"].is_string());
+    c.call(r#"subscribe ["B"]"#);
+    c.call("halt");
+    assert!(c.call("promote [1]")["error"].is_string());
+    c.call("checkpoint");
+    let old = fs::read(dir.path().join("CURRENT")).unwrap();
+    for bad in ["promote [1,true]", "promote []", "promote [1,1]"] {
+        assert!(c.call(bad)["error"].is_string());
+    }
+    assert_eq!(c.call("promote [1]")["affected"], json!([0, 1]));
+    assert_eq!(c.call("promote [1]")["affected"], json!([]));
+    assert_eq!(c.call("promote [2]")["affected"], json!([0, 2]));
+    assert_eq!(c.call("?B(t,x)"), rows);
+    let status = c.call("status");
+    assert_eq!(
+        status["shards"],
+        json!([{"shard":0,"rows":2},{"shard":1,"rows":4},{"shard":2,"rows":2}])
+    );
+    assert_eq!(status["dedication_pending"], true);
+    assert_eq!(fs::read(dir.path().join("CURRENT")).unwrap(), old);
+    assert_eq!(c.call("checkpoint")["checkpoint"], 1);
+    assert_eq!(c.call("status")["dedication_pending"], false);
+    assert!(!dir.path().join("snapshot-1-1.mud").exists());
+    c.call("resume");
+    assert_eq!(c.call(&batch), delta);
+    assert_eq!(c.call("-A(1,0)")["removed"], json!([]));
+    assert_eq!(
+        c.call("-A(2,0)")["removed"],
+        json!([{"table":"B","row":[2,0]}])
+    );
+    c.stop();
+
+    let mut c = Client::with_options(state, 2, &["--partitions", "1"]);
+    assert_eq!(c.call("status")["dedicated_keys"], json!([1, 2]));
+    assert_eq!(c.call("?B(t,x)"), rows);
+    c.call("halt");
+    assert_eq!(c.call("rebalance [0,1,1]")["moved"], json!([2]));
+    assert_eq!(c.call("status")["worker_rows"], json!([2, 6]));
+    assert_eq!(c.call("?B(t,x)"), rows);
+    c.call("resume");
+    c.call("A(2,42)");
+    assert_eq!(c.call("checkpoint")["checkpoint"], 2);
+    assert!(dir.path().join("snapshot-2-2.mud").exists());
+    c.stop();
+
+    // Previously dedicated partitions shift IDs on expansion. A third key is newly dedicated.
+    let mut c = Client::with_options(
+        state,
+        3,
+        &[
+            "--partitions",
+            "4",
+            "--dedicate",
+            "[2,3,1]",
+            "--durability",
+            "journal",
+        ],
+    );
+    assert_eq!(c.call("status")["dedicated_keys"], json!([1, 2, 3]));
+    assert_eq!(c.call("?B(2,42)")["rows"], json!([{}]));
+    assert_eq!(c.call("?B(1,0)")["rows"], json!([{}]));
+    assert_eq!(c.call("?B(3,1)")["rows"], json!([{}]));
+    let tail = r#"{"epoch":3,"changes":["-A(3,1)","A(8,7)"]}"#;
+    let delta = c.call(tail);
+    assert_eq!(delta["removed"].as_array().unwrap().len(), 2);
+    c.stop();
+    let mut c = Client::with_options(state, 2, &["--partitions", "4"]);
+    assert_eq!(c.call(tail), delta);
+    assert_eq!(c.call("status")["dedicated_keys"], json!([1, 2, 3]));
+    c.call("halt");
+    assert_eq!(c.call("restore 2")["restored"], 2);
+    assert_eq!(c.call("?B(3,1)")["rows"], json!([{}]));
+    assert_eq!(c.call("?B(8,7)")["rows"], json!([]));
+}
+
+#[test]
+fn skewed_tenants_are_independently_movable_without_changing_the_small_tenants() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::with_options(Some(dir.path()), 4, &["--partitions", "8"]);
+    c.call("subscribe []");
+    let mut changes = vec!["View(t,x) :- Source(t,x)".to_owned()];
+    for t in 0..1200 {
+        let size = if t < 19 { 73 } else { 1 };
+        changes.extend((0..size).map(|x| format!("Source({t},{x})")));
+    }
+    let input = json!({"epoch":1,"changes":changes}).to_string();
+    let delta = c.call(&input);
+    assert_eq!(delta["epoch"], 1);
+    c.call("halt");
+    c.call("checkpoint");
+    let keys: Vec<_> = (0..19).collect();
+    c.call(&format!("promote {}", json!(keys)));
+    let status = c.call("status");
+    let shards = status["shards"].as_array().unwrap();
+    assert_eq!(shards.len(), 27);
+    assert!(shards[8..].iter().all(|s| s["rows"] == 146));
+    assert_eq!(
+        shards[..8]
+            .iter()
+            .map(|s| s["rows"].as_u64().unwrap())
+            .sum::<u64>(),
+        2362
+    );
+    assert_eq!(c.call("rebalance")["epoch"], 1);
+    assert_eq!(c.call("tables View")["tables"][0]["count"], 2568);
+    c.call("resume");
+    assert_eq!(c.call(&input), delta);
+    for t in 0..19 {
+        assert_eq!(c.call(&format!("?View({t},72)"))["rows"], json!([{}]));
+    }
+}

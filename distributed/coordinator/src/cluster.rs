@@ -161,7 +161,7 @@ impl Cluster {
             reply,
         };
         if let Some(store) = &mut self.store {
-            store.publish(&record)?;
+            store.publish(&record, &self.peers.routing)?;
         }
         let result = record.reply.clone();
         self.last = Some(record);
@@ -190,11 +190,12 @@ impl Cluster {
     }
 
     fn control(&mut self, verb: &str, arg: &str) -> Result<Value> {
-        if !matches!(verb, "restore" | "rebalance") && !arg.is_empty() {
-            return Err(format!("usage: {verb}").into());
-        }
-        if verb == "rebalance" {
-            return self.rebalance(arg);
+        match verb {
+            "promote" => return self.promote(arg),
+            "rebalance" => return self.rebalance(arg),
+            "restore" => {}
+            _ if !arg.is_empty() => return Err(format!("usage: {verb}").into()),
+            _ => {}
         }
         let store = self
             .store
@@ -237,17 +238,48 @@ impl Cluster {
         }
     }
 
-    fn rebalance(&mut self, arg: &str) -> Result<Value> {
+    fn require_snapshot(&self) -> Result<()> {
         if !self.halted {
-            return Err("halt before rebalancing".to_owned().into());
+            return Err("halt before changing partition placement".to_owned().into());
         }
+        if self.epoch() == 0 || self.store.as_ref().map(Store::snapshot) != Some(self.epoch()) {
+            return Err("checkpoint the current epoch first".to_owned().into());
+        }
+        Ok(())
+    }
+
+    fn promote(&mut self, arg: &str) -> Result<Value> {
+        self.require_snapshot()?;
+        let keys: Vec<Value> =
+            serde_json::from_str(arg).map_err(|_| "expected promote [key,...]".to_string())?;
+        if keys.is_empty() {
+            return Err("expected at least one key".to_owned().into());
+        }
+        let mut routing = self.peers.routing.clone();
+        routing.extend(&keys)?;
+        let affected = self.peers.promote(routing)?;
+        self.reload(&affected)?;
+        Ok(
+            json!({"epoch":self.epoch(),"halted":true,"dedicated_keys":self.peers.routing.keys(),
+                  "placement":self.peers.owners(),"affected":affected}),
+        )
+    }
+
+    fn reload(&mut self, ids: &[usize]) -> io::Result<()> {
+        self.store
+            .as_mut()
+            .unwrap()
+            .restore_selected(&mut self.peers, ids)?;
+        let subscribe = Request::Subscribe(self.subscriptions.clone());
+        for reply in self.peers.batch(ids.iter().map(|&id| (id, &subscribe)))? {
+            reply.map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    fn rebalance(&mut self, arg: &str) -> Result<Value> {
+        self.require_snapshot()?;
         let epoch = self.epoch();
-        let store = self.store.as_mut().unwrap(); // halt requires persistent state
-        if store.snapshot() != epoch || epoch == 0 {
-            return Err("checkpoint the current epoch before rebalancing"
-                .to_owned()
-                .into());
-        }
         let plan = if arg.is_empty() {
             let tables = replies(self.peers.round(&Request::Tables)?)?;
             let counts: Vec<u64> = tables.iter().map(row_count).collect();
@@ -260,16 +292,12 @@ impl Cluster {
         // From the first release until the last subscription, all errors are
         // fatal. No client can observe a partially migrated world.
         let moved = self.peers.reassign(plan)?;
-        store.restore_selected(&mut self.peers, &moved)?;
-        let subscribe = Request::Subscribe(self.subscriptions.clone());
-        for reply in self.peers.batch(moved.iter().map(|&id| (id, &subscribe)))? {
-            reply.map_err(io::Error::other)?;
-        }
+        self.reload(&moved)?;
         Ok(json!({"epoch":epoch, "halted":true, "moved":moved, "placement":self.peers.owners()}))
     }
 
     fn query(&mut self, body: &str) -> Result<Value> {
-        let target = placement::route(body, true, &mut self.schema.clone(), self.peers.len())?;
+        let target = placement::route(body, true, &mut self.schema.clone(), &self.peers.routing)?;
         let request = Request::Query(body.to_owned());
         if let Some(i) = target {
             return Ok(self.peers.one(i, &request)??);
@@ -314,6 +342,9 @@ impl Cluster {
         if let Some(session) = status {
             return Ok(json!({"epoch":self.epoch(), "shards":shards,
                 "placement":self.peers.owners(), "worker_rows":worker_rows,
+                "shared_partitions":self.peers.routing.shared,
+                "dedicated_keys":self.peers.routing.keys(),
+                "dedication_pending":self.store.as_ref().is_some_and(|s| s.keys() != self.peers.routing.keys()),
                 "persistent":self.store.is_some(), "in_transaction":session.in_transaction(),
                 "halted":self.halted, "durability":self.store.as_ref().map(|s| s.durability),
                 "durable_epoch":self.store.as_ref().map(Store::epoch),
@@ -342,7 +373,7 @@ impl Cluster {
         let (verb, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         if matches!(
             verb,
-            "checkpoint" | "halt" | "resume" | "restore" | "rebalance"
+            "checkpoint" | "halt" | "resume" | "restore" | "rebalance" | "promote"
         ) {
             if session.in_transaction() {
                 return Err("finish the open transaction first".to_owned().into());
@@ -434,7 +465,7 @@ fn apply(peers: &mut Fleet, schema: &mut Schema, changes: &[String]) -> Result<V
         let line = line.trim();
         let sign = if line.starts_with('-') { '-' } else { '+' };
         let body = line.strip_prefix(['+', '-']).unwrap_or(line);
-        let target = placement::route(body, false, &mut next, peers.len())?;
+        let target = placement::route(body, false, &mut next, &peers.routing)?;
         let statement = format!("{sign}{body}");
         if let Some(i) = target {
             partitions[i].push(statement);

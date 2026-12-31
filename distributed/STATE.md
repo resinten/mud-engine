@@ -13,7 +13,9 @@ A location identifies one world. Switching to an empty location starts a fresh w
 
 ## Partition placement
 
-The legacy `workers` field in `CURRENT` counts logical partitions. Snapshot object names include the partition ID. Physical hosts are chosen at launch. See [distributing state across VMs](README.md#distribute-state-across-vms) for scaling a worker pool, splitting older snapshots and moving partitions while halted. Changing placement or splitting on read has no S3 write cost. A subsequent checkpoint at a newer epoch publishes the expanded partition count. New snapshots also record each partition’s internal payload CRC to detect accidental substitution of another valid snapshot.
+The legacy `workers` field in `CURRENT` counts shared hash partitions. Snapshot object names include the partition ID. Physical hosts are chosen at launch. See [distributing state across VMs](README.md#distribute-state-across-vms) for scaling a worker pool, splitting older snapshots and moving partitions while halted. Changing placement or splitting on read has no S3 write cost. A subsequent checkpoint at a newer epoch publishes the expanded partition count. New snapshots also record each partition’s internal payload CRC to detect accidental substitution of another valid snapshot.
+
+[Hybrid routing](README.md#hybrid-routing-for-skewed-keys) uses manifest version 2. The ordered `dedicated` list contains typed keys. Its first `snapshot_dedicated` keys already have their own objects after the shared partitions. The coordinator extracts later keys from their original shared objects during recovery. This lets a checkpoint publish a promotion with one conditional update of `CURRENT` and no changes to existing snapshot objects. The storage adapter protocol is unchanged.
 
 ## Durability and scheduling
 
@@ -63,7 +65,7 @@ Grant the coordinator the following permissions for its dedicated location.
 
 Run **one active coordinator per prefix**. S3 uses optimistic concurrency. A second process can open the same state and serve stale reads. Each session creates an independent random writer ID and writes only to its own object keys. Publishing `CURRENT` uses `If-None-Match: *` for new state or `If-Match` with the last observed ETag. A losing writer stops at publication. In checkpoint mode it may already have acknowledged in-memory changes and served reads. There is no distributed lease or automatic failover.
 
-In checkpoint mode, startup reads the manifest or checks for an empty prefix. The first checkpoint reserves an empty manifest before uploading any data, allowing recovery if the first upload fails. Each checkpoint uploads the shards and a single latest-batch retry record, then conditionally publishes the new manifest. Repeating a checkpoint without new commits performs no writes.
+In checkpoint mode, startup reads the manifest or checks for an empty prefix. The first checkpoint reserves an empty manifest before uploading any data, allowing recovery if the first upload fails. Each checkpoint uploads the shards and a single latest-batch retry record, then conditionally publishes the new manifest. Repeating a checkpoint without new commits or newly dedicated keys performs no writes.
 
 In journal mode every batch additionally waits for its journal upload and a conditional manifest PUT. These two serial requests can dominate latency for small batches. Batch changes and use subscriptions to limit journaled results.
 

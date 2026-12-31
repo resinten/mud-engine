@@ -200,6 +200,26 @@ def test_checkpoint_only(deny, writes):
     assert expanded["rows"] == rows["rows"] + [{"t": 7}] and not writes
     print("Expanded and moved S3 partitions without writing between checkpoints")
 
+    _, promoted, pending, views = run(
+        ["halt", "promote [1,7]", "status", "?B(t)"], *layout, uri=uri)
+    assert promoted["dedicated_keys"] == [1, 7] and pending["dedication_pending"]
+    assert views == expanded and not writes
+    deny.add("CURRENT")
+    assert "adapter" in run(["checkpoint"], *layout, "--dedicate", "[1,7]", uri=uri, fail=True)
+    deny.clear()
+    writes.clear()
+    assert run(["status"], *layout, uri=uri)[0]["dedicated_keys"] == []
+    assert not writes
+    run(["halt", "promote [1,7]", "checkpoint", "checkpoint"], *layout, uri=uri)
+    assert len(writes) == 1 and writes[0][1].endswith("/CURRENT"), writes
+    writes.clear()
+    status, views = run(["status", "?B(t)"], *layout, uri=uri)
+    assert status["dedicated_keys"] == [1, 7] and views == expanded and not writes
+    assert [shard["rows"] for shard in status["shards"][8:]] == [2, 2]
+    run(["A(8)", "checkpoint"], *layout, uri=uri)
+    assert run(["?B(7)"], *layout, uri=uri)[0]["rows"] == [{}]
+    print("Promoted dedicated keys, recovered failed metadata publication and saved split objects")
+
     fresh = f"s3://{BUCKET}/interrupted"
     deny.add("snapshot-1-1.mud")
     run(["A(0)"], "--checkpoint-every", "1", uri=fresh, fail=True)

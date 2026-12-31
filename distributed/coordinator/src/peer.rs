@@ -70,8 +70,7 @@ impl Peer {
             .map_err(io::Error::other)?
             .as_u64()
             .ok_or_else(|| io::Error::other("invalid checkpoint size"))?;
-        transfer(&mut self.output, file, len)?;
-        file.sync_all()
+        transfer(&mut self.output, file, len)
     }
 
     pub fn import(&mut self, file: &mut File) -> io::Result<()> {

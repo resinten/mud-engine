@@ -90,6 +90,19 @@ python3 distributed/debug_smoke.py
 
 The binaries are `target/release/mud` and `distributed/target/release/mud-cluster`. The development build uses the same output path as the standard cluster build.
 
+## State storage
+
+Omit `--state` for an ephemeral session. Use `--state ./stream-state` for a local directory. For S3, install the optional adapter **on the coordinator** and use a dedicated bucket prefix.
+
+```sh
+python3 -m pip install ./mud_state_s3-*.whl
+./mud-cluster --workers 4 --state s3://my-bucket/streams/orders
+```
+
+The wheel comes with the cluster archive. From source use `python3 -m pip install ./distributed/adapters/s3` in the repository root. Both the journal and checkpoints go to S3. Each acknowledged batch waits for two S3 writes. Use a single active coordinator per prefix and batch changes to amortize latency.
+
+See [State adapters](STATE.md) for credentials, recovery, permissions, costs and the executable plugin protocol.
+
 ## Multi-machine execution and recovery
 
 ```sh
@@ -106,11 +119,11 @@ Use a dedicated private directory on a durable local filesystem for `--state`. O
 Snapshots are **manual and synchronous**. There is no timer or automatic snapshot on exit. With `--state DIR`, every acknowledged mutation is already journaled. Send `checkpoint` between transactions to limit disk use and restart work. A driver can trigger it after a chosen number of successful commits. Use `status` to compare `epoch` with `checkpoint_epoch` (null without persistence, zero before the first snapshot).
 
 1. The coordinator pauses command processing at the latest committed epoch. Repeating a checkpoint at that epoch is a no-op.
-2. Each worker in turn saves its complete local state. The coordinator streams, syncs and checksums each shard file. All workers stay at the same epoch throughout.
+2. Each worker in turn saves its complete local state. The coordinator streams and checksums each shard file, then syncs it locally or uploads it through the adapter. All workers stay at the same epoch throughout.
 3. After every shard succeeds, the coordinator atomically replaces `CURRENT`, then reclaims old snapshots and journal entries. It keeps the latest batch and response for retries. A success reply looks like `{"checkpoint":42,"ok":true}`.
 4. If a worker or disk operation fails before publication, restart uses the previous manifest and ignores incomplete files. Recovery verifies the selected snapshots and replays committed batches through the latest published epoch. External source offsets and sink acknowledgements remain the application's responsibility.
 
-Allow disk for the journal, old and new snapshots on the coordinator, and temporary space for one local shard on each worker. Unix builds sync directory changes. Windows power-loss durability depends on filesystem behavior.
+With local storage, allow disk for the journal and old and new snapshots on the coordinator. An adapter requires temporary space for one shard or journal entry at a time. Each worker also needs temporary space for its own shard. Unix builds sync directory changes. Windows power-loss durability depends on filesystem behavior.
 
 ## Scope of this first version
 

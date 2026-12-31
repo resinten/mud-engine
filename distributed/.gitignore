@@ -1,1 +1,3 @@
 /target/
+/adapters/s3/build/
+/adapters/s3/*.egg-info/

@@ -13,12 +13,13 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use store::Store;
 
-const HELP: &str = "Usage: mud-cluster [--workers N | --ssh HOST ...] [--state DIR]
+const HELP: &str = "Usage: mud-cluster [--workers N | --ssh HOST ...] [--state DIR|s3://BUCKET/PREFIX] [--state-adapter PROGRAM]
        mud-cluster worker   (private stdin/stdout worker protocol)
 
 Starts two local workers by default. No configuration, listener or persistent
 state is required. Repeat --ssh HOST once per remote shard. --state DIR
-enables a single-writer journal and the checkpoint command.
+enables a single-writer journal and the checkpoint command. S3 uses the
+optional mud-state-s3 executable. Use --state-adapter for other backends.
 
 Use the same first argument in every predicate of a rule or join.
   Player(\"tom\")
@@ -36,6 +37,7 @@ fn run() -> io::Result<()> {
     let mut count = None;
     let mut hosts = Vec::new();
     let mut path = None;
+    let mut adapter = None;
     #[cfg(feature = "debug-server")]
     let mut debug = None;
     while let Some(arg) = args.next() {
@@ -60,6 +62,13 @@ fn run() -> io::Result<()> {
             "--ssh" if count.is_none() => {
                 hosts.push(args.next().ok_or_else(|| io::Error::other(HELP))?);
             }
+            "--state-adapter" if adapter.is_none() => {
+                adapter = Some(PathBuf::from(
+                    args.next()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| io::Error::other(HELP))?,
+                ));
+            }
             "--state" if path.is_none() => {
                 path = Some(PathBuf::from(
                     args.next()
@@ -74,7 +83,12 @@ fn run() -> io::Result<()> {
     if !(1..=256).contains(&n) {
         return Err(io::Error::other("expected 1 to 256 workers"));
     }
-    let store = path.map(|path| Store::open(path, n)).transpose()?;
+    if path.is_none() && adapter.is_some() {
+        return Err(io::Error::other("--state-adapter requires --state"));
+    }
+    let store = path
+        .map(|path| Store::open(path, n, adapter.as_ref().map(|a| a.as_os_str())))
+        .transpose()?;
     let peers = (0..n)
         .map(|i| Peer::spawn(hosts.get(i).map(String::as_str)))
         .collect::<io::Result<Vec<_>>>()?;

@@ -38,8 +38,9 @@ jobs:
       - name: Stage and check binaries
         run: |
           mkdir -p dist/addons/mud/bin
-          cp target/release/${{ matrix.exe }} target/release/${{ matrix.lib }} mud.h README.md C_API.md DEBUG.md demo.mud dist/
+          cp target/release/${{ matrix.exe }} target/release/${{ matrix.lib }} mud.h README.md DEBUG.md demo.mud dist/
           cp godot/addons/mud/mud.gdextension dist/addons/mud/
+          cp C_API.md dist/
           cp target/release/${{ matrix.extension }} dist/addons/mud/bin/
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp target/release/mud.dll.lib dist/

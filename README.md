@@ -6,6 +6,7 @@ Every push, pull request and manual run builds the CLI, C shared library and God
 
 ## Start here
 
+- **[Release notes](CHANGELOG.md)** explain which performance improvements apply automatically and how to enable the new APIs.
 - **[Building a game with the MUD engine](docs/game-development.md)** walks through the sea chest puzzle, from modeling permissions to keeping the UI in sync.
 - **[Instructions for coding agents](docs/agent-integration.md)** is a reusable integration brief for games and other applications, with a worked document-review example and acceptance checklist.
 

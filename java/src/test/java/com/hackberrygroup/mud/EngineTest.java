@@ -2,9 +2,11 @@ package com.hackberrygroup.mud;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.AbstractList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
 import static com.hackberrygroup.mud.Engine.*;
 
 public final class EngineTest {
@@ -103,6 +105,77 @@ public final class EngineTest {
         }
     }
 
+    static void shortKeys() {
+        try (Engine e = new Engine()) {
+            String key = "猫\0🚪";
+            var facts = List.of(fact("One", key), fact("One", 1), fact("Two", key, key),
+                    fact("Two", 1, key), fact("Two", key, 2), fact("Two", 3, 4));
+            e.applyFacts(facts);
+            for (var f : facts) check(e.contains(f.table(), f.row().toArray()));
+            check(e.contains("Two", (byte)3, (short)4));
+            check(!e.contains("One", "1") && !e.contains("Two", key, "2"));
+            check(!e.contains("Two", 1, "猫") && !e.contains("Two", "", ""));
+            fails(EngineException.class, () -> e.contains("Two", (Object)null, 2));
+            fails(IllegalArgumentException.class, () -> e.contains("Two", key, 3.0));
+            fails(IllegalArgumentException.class, () -> e.contains("One", "\ud800"));
+            fails(IllegalArgumentException.class, () -> e.contains("One", 2, 3, "\ud800"));
+            check(e.contains("One", key));
+        }
+    }
+
+    static void buffers() throws Exception {
+        Wire wire = new Wire();
+        var first = wire.data();
+        check(first.isDirect() && first.position() == 0);
+        check(wire.text("small").reset() && wire.data() == first && first.position() == 0);
+        String big = "x".repeat(Wire.RETAIN_LIMIT + 1) + "猫";
+        check(!wire.text(big).reset());
+        try (Engine e = new Engine()) {
+            Fact large = fact("Key", big, Long.MIN_VALUE);
+            var saved = e.applyFacts(List.of(large));
+            check(e.contains("Key", big, Long.MIN_VALUE));
+            fails(EngineException.class, () -> e.contains("Key", 1));
+            fails(EngineException.class, () -> e.contains("Key", 1, null));
+            fails(IllegalArgumentException.class, () -> e.contains("Key", "a", "\udfff"));
+            fails(IllegalArgumentException.class, () -> e.containsMany("Key", List.of(row("a", false))));
+            check(!e.contains("Key", "", 0));
+            check(e.applyFacts(List.of(large)).added().isEmpty());
+            check(e.applyFacts(List.of(), List.of(large)).removed().equals(saved.added()));
+            check(saved.added().equals(List.of(large)));
+            e.applyFacts(List.of(fact("Zero"), fact("Key", "a", 1), fact("Key", "b", 2),
+                    fact("Wide", "a", 1, "β", 2, "c", 3)));
+            check(e.contains("Zero") && e.contains("Wide", "a", (byte)1, "β", (short)2, "c", 3L));
+
+            // Caller code can reenter while the outer request is being encoded.
+            List<List<Object>> nested = new AbstractList<>() {
+                public int size() { return 2; }
+                public List<Object> get(int i) {
+                    check(e.contains("Zero"));
+                    check(e.containsMany("Key", List.of(row("a", 1)))[0]);
+                    return row("a", i);
+                }
+            };
+            check(Arrays.equals(e.containsMany("Key", nested), new boolean[]{false, true}));
+            var pool = Executors.newFixedThreadPool(3);
+            try {
+                var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+                for (String name : List.of("a", "b", "c")) {
+                    futures.add(pool.submit(() -> {
+                        var keys = List.of(row(name, 1), row(name, 2));
+                        for (int i = 0; i < 500; i++) {
+                            check(e.contains("Key", name, 1) == name.equals("a"));
+                            check(Arrays.equals(e.containsMany("Key", keys),
+                                    new boolean[]{name.equals("a"), name.equals("b")}));
+                        }
+                    }));
+                }
+                for (var future : futures) future.get();
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+    }
+
     static void lifetime() {
         Engine e = new Engine();
         var q = e.prepare("A(x)");
@@ -113,6 +186,7 @@ public final class EngineTest {
         e.close();
         e.close();
         fails(IllegalStateException.class, () -> e.execute("B(1)"));
+        fails(IllegalStateException.class, () -> e.contains("A", 1));
         fails(IllegalStateException.class, remaining::query);
         remaining.close();
     }
@@ -120,6 +194,8 @@ public final class EngineTest {
     public static void main(String[] args) throws Exception {
         transactions();
         lookups();
+        shortKeys();
+        buffers();
         lifetime();
         System.out.println("Java engine checks passed");
     }

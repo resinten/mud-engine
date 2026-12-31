@@ -116,9 +116,29 @@ outside the timers, and prints per-process JSON followed by medians. On
 Linux, use `taskset -c 1` before the Python command to pin both runtimes
 to one available CPU. See [recorded results](../BENCHMARK.md#java-and-python).
 
-Each structured batch makes one JNI call. Values cross as length-prefixed
-UTF-8 and signed integers in byte arrays. Projected results materialize as
-nested Java lists. This prototype copies batch data and allocates JVM
-objects for results. Split very large batches to limit peak memory. The
-private encoding is internal to the JAR and library. Use checkpoints for
-persistence.
+To include the original Java prototype, put its matching JAR and native
+library in the same directory and add `--baseline /path/to/directory`.
+Six runs exercise all six execution orders.
+
+## Memory and JNI
+
+These optimizations apply automatically. `contains` returns a primitive
+boolean from JNI. One- and two-field keys pass strings and integers
+directly. Wider keys and zero-field facts use the same typed buffer as
+batches. Prefer `containsMany` when your application already has a list
+of keys.
+
+Each structured batch makes one JNI call. The engine writes UTF-8 and
+signed integers into a direct request buffer. Rust reads it in place.
+Rust also reuses its reply storage and copies completed batch results to
+the JVM. You can keep earlier results across calls and after closing the
+engine.
+
+Each engine caches at most 1 MiB of direct request storage and 1 MiB
+of native reply storage. Larger calls grow these buffers temporarily.
+Closing the engine drops its cache. The JVM reclaims unreachable direct
+buffers on its own schedule. Allow room for the old and new buffers during
+growth if setting `-XX:MaxDirectMemorySize`. Large transactions and returned
+Java objects can still raise peak memory well above the cache limits.
+Use checkpoints for persistence. The private JNI encoding can change
+between builds.

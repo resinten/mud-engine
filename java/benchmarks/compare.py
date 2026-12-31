@@ -120,29 +120,48 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=6)
     parser.add_argument("--interop-only", action="store_true")
+    parser.add_argument("--baseline", type=Path,
+                        help="directory containing an earlier mud.jar and matching native library")
     args = parser.parse_args()
     if not __debug__ or args.runs < 1:
         parser.error("use Python without -O and a positive run count")
     subprocess.run(["javac", "--release", "17", "-encoding", "UTF-8", "-cp", "target/mud.jar",
                     "-d", "target/bench", "benchmarks/Benchmark.java"], cwd=ROOT, check=True)
-    java = ["java", "-Xms32m", "-Xmx512m", "-XX:ActiveProcessorCount=1", "-XX:+UseSerialGC",
-            "-Djava.library.path=target/release", "-cp", os.pathsep.join(["target/mud.jar", "target/bench"]),
-            "Benchmark"]
+
+    def jvm(jar, library):
+        return ["java", "-Xms32m", "-Xmx512m", "-XX:ActiveProcessorCount=1", "-XX:+UseSerialGC",
+                f"-Djava.library.path={library}", "-cp", os.pathsep.join([str(jar), "target/bench"]),
+                "Benchmark"]
+
+    java = jvm("target/mud.jar", "target/release")
     interop(java)
     if args.interop_only:
         return
-    python = [sys.executable, str(Path(__file__).resolve()), "--worker"]
-    samples = {"python": [], "java": []}
+    commands = {"python": [sys.executable, str(Path(__file__).resolve()), "--worker"], "java": java}
+    if args.baseline:
+        directory = args.baseline.resolve()
+        baseline = jvm(directory / "mud.jar", directory)
+        interop(baseline)
+        commands["baseline"] = baseline
+    samples = {name: [] for name in commands}
+    # Balance all positions and both orders in each six-run comparison.
+    names = list(commands)
     for i in range(args.runs):
-        for name in list(samples)[::1 if i % 2 == 0 else -1]:
-            result = sample(java if name == "java" else python)
+        shift = i % len(names)
+        order = names[shift:] + names[:shift]
+        if len(names) == 3 and i % 6 >= 3:
+            order.reverse()
+        for name in order:
+            result = sample(commands[name])
             print(json.dumps(dict(run=i, runtime=name, **result)), flush=True)
             samples[name].append(result)
     print("Medians in ms except peak process memory")
-    print("operation        Python      Java    Java vs Python")
+    print("operation        Python      Java    Java vs Python" +
+          ("   Baseline  Java vs baseline" if args.baseline else ""))
     for key in samples["python"][0]:
-        p, j = (median(x[key] for x in series) for series in samples.values())
-        print(f"{key:14} {p:9.3f} {j:9.3f} {j/p-1:+12.1%}")
+        p, j, *base = (median(x[key] for x in series) for series in samples.values())
+        extra = f" {base[0]:10.3f} {j/base[0]-1:+16.1%}" if base else ""
+        print(f"{key:14} {p:9.3f} {j:9.3f} {j/p-1:+12.1%}{extra}")
 
 
 if __name__ == "__main__":

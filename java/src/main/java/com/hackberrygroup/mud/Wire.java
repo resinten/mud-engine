@@ -3,7 +3,6 @@ package com.hackberrygroup.mud;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -11,23 +10,23 @@ import java.util.Map;
 /** Private JNI encoding shared with src/wire.rs. No per-element JNI calls. */
 final class Wire {
     private static final int INT = -1, NULL = -2, ARRAY = -3, OBJECT = -4, FALSE = -5, TRUE = -6;
-    private ByteBuffer buffer = ByteBuffer.allocate(128);
+    static final int RETAIN_LIMIT = 1 << 20;
+    private ByteBuffer buffer = ByteBuffer.allocateDirect(1024);
 
-    Wire(String operation) {
-        text(operation);
+    ByteBuffer data() { return buffer; }
+
+    boolean reset() {
+        buffer.clear();
+        return buffer.capacity() <= RETAIN_LIMIT;
     }
 
     private ByteBuffer reserve(int size) {
         if (buffer.remaining() < size) {
             int capacity = Math.max(Math.addExact(buffer.position(), size),
                                     (int) Math.min(Integer.MAX_VALUE, 2L * buffer.capacity()));
-            buffer = ByteBuffer.allocate(capacity).put(buffer.flip());
+            buffer = ByteBuffer.allocateDirect(capacity).put(buffer.flip());
         }
         return buffer;
-    }
-
-    byte[] bytes() {
-        return Arrays.copyOf(buffer.array(), buffer.position());
     }
 
     Wire number(int n) {
@@ -72,17 +71,29 @@ final class Wire {
 
     Wire row(List<?> fields) {
         number(fields.size());
-        for (Object value : fields) {
-            if (value == null) number(NULL);
-            else if (value instanceof String s) text(s);
-            else if (value instanceof Long || value instanceof Integer
-                    || value instanceof Short || value instanceof Byte) {
-                number(INT).id(((Number) value).longValue());
-            } else {
-                throw new IllegalArgumentException("expected a string or signed integer");
-            }
-        }
+        for (Object value : fields) field(value);
         return this;
+    }
+
+    Wire key(String table, Object[] fields) {
+        text(table).number(fields.length);
+        for (Object value : fields) field(value);
+        return this;
+    }
+
+    private void field(Object value) {
+        if (value == null) number(NULL);
+        else if (value instanceof String s) text(s);
+        else number(INT).id(integer(value));
+    }
+
+    static long integer(Object value) {
+        if (value instanceof Long || value instanceof Integer
+                || value instanceof Short || value instanceof Byte) {
+            return ((Number) value).longValue();
+        }
+        if (value == null) throw new Engine.EngineException("null fact value");
+        throw new IllegalArgumentException("expected a string or signed integer");
     }
 
     Wire rows(List<? extends List<?>> rows) {

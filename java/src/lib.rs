@@ -2,11 +2,11 @@
 //! live entirely in the same Rust crate used by the Python extension.
 mod wire;
 use jni::{
-    objects::{JByteArray, JClass},
-    sys::{jbyteArray, jint, jlong},
+    objects::{JByteBuffer, JClass, JString},
+    sys::{jboolean, jbyteArray, jint, jlong},
     JNIEnv,
 };
-use mud::{Engine, PreparedQuery};
+use mud::{Engine, PreparedQuery, ScalarRef};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -28,6 +28,7 @@ static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 #[derive(Default)]
 struct World {
     engine: Engine,
+    reply: Output,
     next: i64,
     plans: HashMap<i64, PreparedQuery>,
 }
@@ -64,8 +65,7 @@ fn apply(engine: &mut Engine, commands: Vec<&str>) -> Result<Value> {
 }
 
 impl World {
-    fn request(&mut self, op: &str, mut input: Input<'_>) -> Result<Vec<u8>> {
-        let mut out = Output::default();
+    fn request(&mut self, op: &str, mut input: Input<'_>, out: &mut Output) -> Result<()> {
         let e = &mut self.engine;
         match op {
             "execute" => out.value(&e.execute(input.text()?)?)?,
@@ -73,10 +73,9 @@ impl World {
             "applyFacts" => {
                 out.value(&e.apply_facts(input.list(Input::fact)?, input.list(Input::fact)?)?)?
             }
-            "contains" => out.boolean(e.contains(input.text()?, &input.values()?)?),
             "containsMany" => {
                 let hits = e.contains_many(input.text()?, &input.list(Input::row)?)?;
-                return Ok(hits.into_iter().map(u8::from).collect());
+                out.0.extend(hits.into_iter().map(u8::from));
             }
             "queryMany" => {
                 let results =
@@ -123,7 +122,7 @@ impl World {
             "resetProfile" => e.reset_profile(),
             _ => return Err("unknown JNI operation".into()),
         }
-        Ok(out.0)
+        Ok(())
     }
 }
 
@@ -183,40 +182,134 @@ pub extern "system" fn Java_com_hackberrygroup_mud_Engine_destroy(
     })
 }
 
+fn world(id: jlong) -> Result<Arc<Mutex<World>>> {
+    REGISTRY
+        .lock()
+        .map_err(|_| "registry unavailable")?
+        .worlds
+        .get(&id)
+        .cloned()
+        .ok_or("engine closed".into())
+}
+
+fn with_input<T>(
+    env: &JNIEnv,
+    buffer: &JByteBuffer,
+    length: jint,
+    read: impl FnOnce(Input<'_>) -> Result<T>,
+) -> Result<T> {
+    let capacity = env
+        .get_direct_buffer_capacity(buffer)
+        .map_err(|e| e.to_string())?;
+    if length < 0 || length as usize > capacity {
+        return Err("invalid JNI request length".into());
+    }
+    let ptr = env
+        .get_direct_buffer_address(buffer)
+        .map_err(|e| e.to_string())?;
+    // SAFETY: the JNI local reference keeps this direct allocation alive.
+    // Engine leases it exclusively through the synchronous call. Only the
+    // initialized prefix is read and no borrow can escape the callback.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, length as usize) };
+    read(Input(bytes))
+}
+
+// A null string selects the accompanying integer. Java rejects null fields.
+// Decode modified UTF-8 strictly: NUL and supplementary characters have
+// special encodings, and an unpaired surrogate must never become U+FFFD.
+fn java_text<'a>(s: &'a jni::strings::JavaStr<'_, '_, '_>) -> Result<std::borrow::Cow<'a, str>> {
+    cesu8::from_java_cesu8(s.to_bytes()).map_err(|_| "unpaired UTF-16 surrogate".into())
+}
+
 #[no_mangle]
-pub extern "system" fn Java_com_hackberrygroup_mud_Engine_invoke(
+pub extern "system" fn Java_com_hackberrygroup_mud_Engine_containsSmall(
     env: JNIEnv,
     _: JClass,
     id: jlong,
-    payload: JByteArray,
+    table: JString,
+    a: JString,
+    x: jlong,
+    b: JString,
+    y: jlong,
+    count: jint,
+) -> jboolean {
+    boundary(env, |env| {
+        if !(1..=2).contains(&count) {
+            return Err("expected one or two fields".into());
+        }
+        // SAFETY: the private native method declares all three arguments as
+        // java.lang.String. The JVM enforces that signature before entering.
+        let get = |s| unsafe { env.get_string_unchecked(s) }.map_err(|e| e.to_string());
+        let name = get(&table)?;
+        let name = java_text(&name)?;
+        let first = (!a.is_null()).then(|| get(&a)).transpose()?;
+        let second = (!b.is_null()).then(|| get(&b)).transpose()?;
+        let first = first.as_ref().map(java_text).transpose()?;
+        let second = second.as_ref().map(java_text).transpose()?;
+        let fields = [
+            first.as_deref().map_or(ScalarRef::Int(x), ScalarRef::Text),
+            second.as_deref().map_or(ScalarRef::Int(y), ScalarRef::Text),
+        ];
+        let world = world(id)?;
+        let guard = world.lock().map_err(|_| "engine unavailable")?;
+        Ok(guard
+            .engine
+            .contains_ref(&name, &fields[..count as usize])?
+            .into())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hackberrygroup_mud_Engine_containsDirect(
+    env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    key: JByteBuffer,
+    length: jint,
+) -> jboolean {
+    boundary(env, |env| {
+        let world = world(id)?;
+        let guard = world.lock().map_err(|_| "engine unavailable")?;
+        with_input(env, &key, length, |mut input| {
+            let table = input.text()?;
+            let fields = input.row()?;
+            Ok(guard.engine.contains_ref(table, &fields)?.into())
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hackberrygroup_mud_Engine_invokeDirect(
+    env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    payload: JByteBuffer,
+    length: jint,
 ) -> jbyteArray {
     boundary(env, |env| {
-        let bytes = env
-            .convert_byte_array(&payload)
-            .map_err(|e| e.to_string())?;
-        let mut input = Input(&bytes);
-        let op = input.text()?;
-        let reply = if id == 0 && op == "verify" {
-            Engine::verify(input.text()?)?;
-            Vec::new()
-        } else {
-            let world = REGISTRY
-                .lock()
-                .map_err(|_| "registry unavailable")?
-                .worlds
-                .get(&id)
-                .cloned()
-                .ok_or("engine closed")?;
+        with_input(env, &payload, length, |mut input| {
+            let op = input.text()?;
+            if id == 0 && op == "verify" {
+                Engine::verify(input.text()?)?;
+                return Ok(std::ptr::null_mut());
+            }
+            let world = world(id)?;
             let mut guard = world.lock().map_err(|_| "engine unavailable")?;
-            guard.request(op, input)?
-        };
-        if reply.len() > jint::MAX as usize {
-            return Err("JNI result too large".into());
-        }
-        Ok(env
-            .byte_array_from_slice(&reply)
-            .map_err(|e| e.to_string())?
-            .into_raw())
+            let mut out = std::mem::take(&mut guard.reply);
+            guard.request(op, input, &mut out)?;
+            if out.0.len() > jint::MAX as usize {
+                return Err("JNI result too large".into());
+            }
+            // Java owns its copy and can decode after releasing the engine lock.
+            let result = env
+                .byte_array_from_slice(&out.0)
+                .map_err(|e| e.to_string())?;
+            if out.0.capacity() <= 1 << 20 {
+                out.0.clear();
+                guard.reply = out;
+            }
+            Ok(result.into_raw())
+        })
     })
 }
 
@@ -230,7 +323,9 @@ mod tests {
         // One nullary fact followed by a missing removal list.
         let data = [0, 0, 0, 1, 0, 0, 0, 1, b'A', 0, 0, 0, 0];
         for size in 0..=data.len() {
-            assert!(world.request("applyFacts", Input(&data[..size])).is_err());
+            assert!(world
+                .request("applyFacts", Input(&data[..size]), &mut Output::default())
+                .is_err());
             assert!(!world.engine.exists("A()").unwrap());
         }
     }

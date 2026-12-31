@@ -105,7 +105,7 @@ impl Dictionary {
         id
     }
 
-    pub fn lookup_row(&self, fields: &[Scalar]) -> Option<Row> {
+    pub fn lookup_row(&self, fields: &[impl Hash + indexmap::Equivalent<Scalar>]) -> Option<Row> {
         let mut row = Row::with_capacity(fields.len());
         for field in fields {
             row.push(self.lookup(field)?);
@@ -176,6 +176,19 @@ impl Engine {
 
     /// Test visible membership without parsing a query or materializing bindings.
     pub fn contains(&self, table: &str, fields: &[Scalar]) -> Result<bool> {
+        self.contains_key(table, fields)
+    }
+
+    /// Test membership without allocating owned strings for the key.
+    pub fn contains_ref(&self, table: &str, fields: &[ScalarRef<'_>]) -> Result<bool> {
+        self.contains_key(table, fields)
+    }
+
+    fn contains_key(
+        &self,
+        table: &str,
+        fields: &[impl Hash + indexmap::Equivalent<Scalar>],
+    ) -> Result<bool> {
         validate_name(table)?;
         self.live.check_arity(table, fields.len())?;
         let Some(t) = self.live.tables.get(table) else {

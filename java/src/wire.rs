@@ -1,5 +1,5 @@
 //! Private, in-process wire format shared with Wire.java. A batch uses one
-//! byte array in each direction. No JNI local references per row or value.
+//! direct request and a JVM-owned reply. No JNI local references per row or value.
 //! Lengths are big-endian i32. Nonnegative scalar tags are UTF-8 byte counts.
 use crate::Result;
 use mud::{Fact, Scalar, ScalarRef};

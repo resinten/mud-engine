@@ -259,6 +259,10 @@ godot --headless --path godot --script smoke.gd
 
 ### C ABI
 
+The [structured C API](C_API.md) accepts typed batches, bulk probes and
+prepared joins with reusable result buffers. The original JSON API and
+the structured calls share the same world.
+
 Use mud.h with libmud.so, mud.dll or libmud.dylib. Pass commands to mud_execute, copy the
 JSON into client-owned memory, release the response with mud_free_string. Serialize access to each handle and call
 mud_free once on teardown. The dynamic library requires this adapter for

@@ -169,6 +169,39 @@ impl Engine {
     pub fn in_transaction(&self) -> bool {
         self.batch.is_some()
     }
+    /// Apply only fact and rule changes in order, returning one net commit.
+    /// This never joins or cancels a caller's existing transaction.
+    pub fn apply(&mut self, commands: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Value> {
+        if self.in_transaction() {
+            return Err("apply requires no open transaction".into());
+        }
+        self.execute("begin")?;
+        for line in commands {
+            let line = line.as_ref().trim();
+            let cmd = line.split_whitespace().next().unwrap_or("");
+            if line.starts_with('?')
+                || matches!(
+                    cmd,
+                    "begin"
+                        | "commit"
+                        | "rollback"
+                        | "compact"
+                        | "load"
+                        | "save"
+                        | "verify"
+                        | "rules"
+                        | "tables"
+                )
+            {
+                self.execute("rollback")?;
+                return Err("apply accepts only fact and rule changes".into());
+            }
+            // execute cancels the transaction on a parse or validation error.
+            self.execute(line)?;
+        }
+        self.execute("commit")
+    }
+
     /// Execute one command. Any error cancels an open transaction.
     pub fn execute(&mut self, line: &str) -> Result<Value> {
         let result = self.command(line.trim());

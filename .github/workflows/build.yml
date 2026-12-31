@@ -40,12 +40,15 @@ jobs:
           mkdir -p dist/addons/mud/bin
           cp target/release/${{ matrix.exe }} target/release/${{ matrix.lib }} mud.h README.md DEBUG.md demo.mud dist/
           cp godot/addons/mud/mud.gdextension dist/addons/mud/
+          cp C_API.md dist/
           cp target/release/${{ matrix.extension }} dist/addons/mud/bin/
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp target/release/mud.dll.lib dist/
           else
             cc tests/client.c -Ldist -lmud -o client
             LD_LIBRARY_PATH="$PWD/dist" DYLD_LIBRARY_PATH="$PWD/dist" ./client
+            cc -std=c11 -Wall -Wextra -Werror tests/structured.c -Ldist -lmud -o structured
+            LD_LIBRARY_PATH="$PWD/dist" DYLD_LIBRARY_PATH="$PWD/dist" ./structured "$RUNNER_TEMP/abi test.mud"
           fi
           dist/${{ matrix.exe }} < demo.mud > replies.jsonl
           grep -q '"name":"tom"' replies.jsonl

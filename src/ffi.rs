@@ -60,3 +60,5 @@ pub unsafe extern "C" fn mud_debug_stop(engine: *mut Engine) {
         world.stop_debug()
     }
 }
+
+mod structured;

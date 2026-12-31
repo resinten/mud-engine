@@ -1,6 +1,6 @@
 //! One ordered, exclusive session per worker. No shared server or listener.
 use crate::placement::Routing;
-use mud_cluster_protocol::{receive, send, transfer, Reply, Request, VERSION};
+use mud_cluster_protocol::{receive, send, send_group, transfer, Reply, Request, VERSION};
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -59,7 +59,7 @@ impl Peer {
     }
 
     fn send(&mut self, id: usize, req: &Request) -> io::Result<()> {
-        send(&mut self.input, &(id, req))
+        send(&mut self.input, &[(id, req)])
     }
 
     fn receive(&mut self) -> io::Result<Reply> {
@@ -145,28 +145,34 @@ impl Fleet {
         self.batch((0..self.len()).map(|id| (id, req)))
     }
 
-    // Keep at most one outstanding request per pipe so a large reply cannot
-    // block a worker while the coordinator is sending the next request.
-    // Drain every reply, even on rejection, and return them in input order.
+    // Send one group per active worker before waiting. Keep only one group
+    // outstanding per pipe, including when a large broadcast needs splitting.
+    // Always drain rejected stages before sending abort.
     pub fn batch<'a>(
         &mut self,
         requests: impl Iterator<Item = (usize, &'a Request)>,
     ) -> io::Result<Vec<Reply>> {
-        let mut queues = vec![std::collections::VecDeque::new(); self.count()];
+        let mut groups = vec![Vec::new(); self.count()];
         let mut replies = Vec::new();
         for (id, req) in requests {
-            queues[self.owners[id]].push_back((replies.len(), id, req));
+            groups[self.owners[id]].push((replies.len(), id, req));
             replies.push(None);
         }
-        while queues.iter().any(|q| !q.is_empty()) {
-            for (worker, q) in self.workers.iter_mut().zip(&queues) {
-                if let Some(&(_, id, req)) = q.front() {
-                    worker.send(id, req)?;
+        let mut pending = Vec::with_capacity(self.count());
+        while groups.iter().any(|group| !group.is_empty()) {
+            for (index, group) in groups.iter().enumerate() {
+                if group.is_empty() {
+                    continue;
                 }
+                let count = send_group(
+                    &mut self.workers[index].input,
+                    group.iter().map(|&(_, id, req)| (id, req)),
+                )?;
+                pending.push((index, count));
             }
-            for (worker, q) in self.workers.iter_mut().zip(&mut queues) {
-                if let Some((pos, _, _)) = q.pop_front() {
-                    replies[pos] = Some(worker.receive()?);
+            for (index, count) in pending.drain(..) {
+                for (position, _, _) in groups[index].drain(..count) {
+                    replies[position] = Some(self.workers[index].receive()?);
                 }
             }
         }

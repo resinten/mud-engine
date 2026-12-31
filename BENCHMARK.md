@@ -721,3 +721,75 @@ Recording was slower than leaving profiling off in 9 of 12 and 12 of
 12 runs respectively. Each support mutation reads the clock twice while
 recording, and each rule evaluation updates statistics. Enable diagnostics
 for short intervals and turn them off when comparing production throughput.
+
+## Java and Python
+
+Use the [Java binding instructions](java/README.md#build-and-run) and
+install the Python wheel from the same revision. On Linux, pick an
+available CPU. The driver checks a Python → Java → Python checkpoint
+exchange first. Both runtimes exercise the same Rust engine, scalar types,
+rules, composite indexes, subscriptions and single engine thread.
+
+```sh
+bash java/build.sh test
+python -m pip install .
+taskset -c 1 python java/benchmarks/compare.py --runs 12
+```
+
+The [driver](java/benchmarks/compare.py) alternates which runtime goes
+first in each pair. The [Java worker](java/benchmarks/Benchmark.java)
+uses a 32–512 MiB heap, one active CPU and Serial GC. These measurements
+use a shared Linux x86-64 AMD EPYC host, Rust 1.100.1 release builds,
+Temurin 17.0.21.1 and CPython 3.12.14.
+
+- Each fresh process runs the entire workload twice, with a new engine
+  each time. First ingest includes the first large call after setup.
+  Warmed ingest uses the second world. Both exclude runtime startup,
+  rule installation and constructing input lists.
+- Each ingest commits 102,400 facts for 16 tenants with four Watch facts
+  per entity, producing 16,384 Out rows through two joins.
+- Each read sample checks 2,048 alternating hits and misses. A projection
+  and a prepared two-table join each return 4,096 values in 2,048 groups.
+  Individual membership uses a host-language loop. The other reads make
+  one binding call per batch.
+- Updates time removing and restoring 1,024 Owner facts. Empty subscriptions
+  suppress all deltas. Subscribing to Out returns 1,024 rows per commit.
+- Timings include conversion, native work and materializing results.
+  Validation runs outside the timer. In the second world, each repeated
+  operation has six warm-ups and 11 timed samples. Peak RSS covers both
+  worlds, the entire runtime, input and result objects, and native memory.
+
+The table gives medians across 12 process pairs (two runs of six pairs)
+using each process's median for repeated operations. Units are elapsed
+milliseconds unless marked. Lower is better. The final column counts
+pairs with a lower Java measurement.
+
+| Operation | Python | Java | Java vs Python | Java lower |
+| --- | ---: | ---: | ---: | ---: |
+| First ingest | 1,078.028 | 1,174.778 | +9.0% | 3/12 |
+| Warmed ingest | 923.532 | 1,072.344 | +16.1% | 3/12 |
+| Individual membership | 0.793 | 2.899 | +265.4% | 0/12 |
+| Bulk membership | 0.461 | 0.810 | +75.5% | 0/12 |
+| Projected lookups | 5.207 | 4.716 | -9.4% | 7/12 |
+| Prepared joins | 10.944 | 9.910 | -9.4% | 7/12 |
+| Updates with empty subscriptions | 18.540 | 20.285 | +9.4% | 4/12 |
+| Updates with Out deltas | 25.798 | 27.236 | +5.6% | 7/12 |
+| Peak process RSS (MiB) | 71.564 | 141.131 | +97.2% | 0/12 |
+
+The clearest differences were membership and memory. Python had lower
+times in all 12 pairs for both membership workloads. Java's own median
+fell from 2.899 ms to 0.810 ms when switching from 2,048 individual calls
+to one batch. That makes batching a good first choice in JVM applications.
+Java used about 70 MiB more peak process memory under these JVM settings.
+
+Projected lookups and prepared joins had lower Java medians, but Java
+won only seven of 12 pairs for each. The prepared join process medians
+ranged from 7.79 to 20.00 ms on Java and from 9.30 to 44.21 ms on Python.
+The difference is too variable to justify switching runtimes for speed.
+Warmed ingest favored Python in nine pairs.
+
+The Java adapter serializes inputs into a byte array per call, copies it
+across JNI and materializes the response. The Python wrapper can borrow
+strings for bulk probes. Testing buffer reuse and a specialized point-read
+path would help isolate the cost of this prototype. Results apply to the
+tested bindings and runtime settings on this shared host.

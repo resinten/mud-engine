@@ -26,6 +26,13 @@ assert world.query("CanPlay(name)") == [{"name": "tom"}]
 
 See the [Python API](python/README.md) and [release guide](python/RELEASING.md).
 
+## Java (experimental)
+
+The [Java 17+ API](java/README.md) embeds the Rust engine through JNI.
+Build the JAR and platform library with `bash java/build.sh test`.
+It supports transactional updates, indexed bulk reads, prepared joins
+and [checkpoint exchange with Python](java/README.md#compare-with-python).
+
 ## Play the Godot example
 
 [Last Light](examples/last_light) is a short point-and-click game. Hover

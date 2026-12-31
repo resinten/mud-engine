@@ -2,10 +2,10 @@
 //! Local stores lock the directory. Remote writers use distinct object names
 //! and compare-and-swap CURRENT so a losing writer cannot overwrite live data.
 mod backend;
+mod split;
 
-use crate::peer::Peer;
+use crate::peer::Fleet;
 use backend::Backend;
-use mud_cluster_protocol::VERSION;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -13,6 +13,9 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::PathBuf;
+
+// Independent of the private worker wire protocol.
+const VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,10 +34,16 @@ struct Head {
     #[serde(default)]
     rewinds: u64,
     version: u32,
-    workers: usize,
+    // Version 1 called the logical partition count "workers".
+    #[serde(rename = "workers")]
+    partitions: usize,
     epoch: u64,
     snapshot: u64,
     checksums: Vec<u32>,
+    // A valid BinaryV1 file includes its own CRC. CRC over the whole
+    // codeword is a constant, so also bind each ID to the payload CRC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    payload_crcs: Vec<u32>,
     // One range per writer since the last checkpoint, not one entry per batch.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     writers: BTreeMap<u64, String>,
@@ -43,14 +52,22 @@ struct Head {
 }
 
 impl Head {
-    fn validate(&self, workers: usize, writer: &str) -> io::Result<()> {
+    fn validate(&self, partitions: usize, expand: bool, writer: &str) -> io::Result<()> {
         if self.version != VERSION
-            || self.workers != workers
+            || !(1..=256).contains(&self.partitions)
+            || (self.partitions != partitions
+                && (!expand || !partitions.is_multiple_of(self.partitions)))
+            || (!self.payload_crcs.is_empty() && self.payload_crcs.len() != self.checksums.len())
             || self.snapshot > self.epoch
-            || self.checksums.len() != if self.snapshot == 0 { 0 } else { workers }
+            || self.checksums.len()
+                != if self.snapshot == 0 {
+                    0
+                } else {
+                    self.partitions
+                }
         {
             return Err(io::Error::other(
-                "incompatible state version, worker count or checkpoint",
+                "incompatible state version, worker count or checkpoint (pass --partitions with the saved count or a multiple to expand)",
             ));
         }
         let remote = !writer.is_empty();
@@ -141,10 +158,19 @@ fn checksum(file: &mut File) -> io::Result<u32> {
     Ok(hash.finalize())
 }
 
+fn payload_crc(file: &mut File) -> io::Result<u32> {
+    file.seek(std::io::SeekFrom::End(-4))?;
+    let mut trailer = [0; 4];
+    file.read_exact(&mut trailer)?;
+    file.rewind()?;
+    Ok(u32::from_le_bytes(trailer))
+}
+
 impl Store {
     pub fn open(
         path: PathBuf,
-        workers: usize,
+        partitions: usize,
+        expand: bool,
         adapter: Option<&OsStr>,
         requested: Option<Durability>,
     ) -> io::Result<Self> {
@@ -161,15 +187,16 @@ impl Store {
                 },
                 rewinds: 0,
                 version: VERSION,
-                workers,
+                partitions,
                 epoch: 0,
                 snapshot: 0,
                 checksums: vec![],
+                payload_crcs: vec![],
                 writers: BTreeMap::new(),
                 snapshot_writer: String::new(),
             }
         };
-        head.validate(workers, backend.writer())?;
+        head.validate(partitions, expand, backend.writer())?;
         let durability = requested.unwrap_or(head.durability);
         let mut store = Self {
             backend,
@@ -231,20 +258,41 @@ impl Store {
         write(self.backend.as_mut(), "CURRENT", &self.head)
     }
 
-    pub fn restore(&mut self, peers: &mut [Peer]) -> io::Result<u64> {
+    pub fn restore(&mut self, peers: &mut Fleet) -> io::Result<u64> {
+        let all: Vec<_> = (0..peers.len()).collect();
+        self.restore_selected(peers, &all)?;
+        Ok(self.head.snapshot)
+    }
+
+    pub fn restore_selected(&mut self, peers: &mut Fleet, selected: &[usize]) -> io::Result<()> {
+        let old = self.head.partitions;
+        let mut wanted = vec![false; peers.len()];
+        for &id in selected {
+            wanted[id] = true;
+        }
         for (i, crc) in self.head.checksums.iter().enumerate() {
+            if !wanted.iter().skip(i).step_by(old).any(|&v| v) {
+                continue;
+            }
             let mut file = self.backend.get(&self.head.shard(i))?;
-            if checksum(&mut file)? != *crc {
+            if checksum(&mut file)? != *crc
+                || (!self.head.payload_crcs.is_empty()
+                    && payload_crc(&mut file)? != self.head.payload_crcs[i])
+            {
                 return Err(io::Error::other(format!(
                     "checkpoint mismatch on shard {i}"
                 )));
             }
-            peers[i].import(&mut file)?;
+            if old == peers.len() {
+                peers.import(i, &mut file)?;
+            } else {
+                split::restore(file, i, old, &wanted, peers)?;
+            }
         }
-        Ok(self.head.snapshot)
+        Ok(())
     }
 
-    pub fn checkpoint(&mut self, peers: &mut [Peer], latest: &Record) -> io::Result<()> {
+    pub fn checkpoint(&mut self, peers: &mut Fleet, latest: &Record) -> io::Result<()> {
         let epoch = latest.epoch;
         if self.head.snapshot == epoch {
             return Ok(());
@@ -252,10 +300,12 @@ impl Store {
         self.initialize()?;
         let writer = self.backend.writer().to_owned();
         let mut checksums = Vec::new();
-        for (i, peer) in peers.iter_mut().enumerate() {
+        let mut payload_crcs = Vec::new();
+        for i in 0..peers.len() {
             let mut file = self.backend.stage()?;
-            peer.export(file.as_file_mut())?;
+            peers.export(i, file.as_file_mut())?;
             checksums.push(checksum(file.as_file_mut())?);
+            payload_crcs.push(payload_crc(file.as_file_mut())?);
             self.backend.put(&shard(&writer, epoch, i), file)?;
         }
         // Checkpoint-only mode saves just the retry record at the durable cut.
@@ -276,10 +326,11 @@ impl Store {
             durability: self.durability,
             rewinds: self.head.rewinds,
             version: VERSION,
-            workers: peers.len(),
+            partitions: peers.len(),
             epoch,
             snapshot: epoch,
             checksums,
+            payload_crcs,
             writers,
             snapshot_writer: writer,
         };
@@ -315,10 +366,11 @@ impl Store {
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("rewind count exhausted"))?,
             version: VERSION,
-            workers: self.head.workers,
+            partitions: self.head.partitions,
             epoch: snapshot,
             snapshot,
             checksums: self.head.checksums.clone(),
+            payload_crcs: self.head.payload_crcs.clone(),
             writers,
             snapshot_writer: self.head.snapshot_writer.clone(),
         };

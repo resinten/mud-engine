@@ -1,4 +1,4 @@
-use crate::peer::Peer;
+use crate::peer::Fleet;
 use crate::placement::{self, Schema};
 use crate::store::{Record, Store};
 use mud_cluster_protocol::{Reply, Request, MAX_INPUT};
@@ -37,8 +37,9 @@ struct Batch {
 }
 
 pub struct Cluster {
-    peers: Vec<Peer>,
+    peers: Fleet,
     schema: Schema,
+    subscriptions: Option<Vec<String>>,
     store: Option<Store>,
     last: Option<Record>,
     every: u64,
@@ -56,15 +57,6 @@ pub struct Session {
     generation: u64,
 }
 
-// Send to all destinations before waiting. Always drain all replies, including
-// when one worker rejected a stage, so Abort starts on an aligned channel.
-fn round(peers: &mut [Peer], request: &Request) -> io::Result<Vec<Reply>> {
-    for peer in peers.iter_mut() {
-        peer.send(request)?;
-    }
-    peers.iter_mut().map(Peer::receive).collect()
-}
-
 fn replies(responses: Vec<Reply>) -> Result<Vec<Value>> {
     Ok(responses
         .into_iter()
@@ -73,9 +65,9 @@ fn replies(responses: Vec<Reply>) -> Result<Vec<Value>> {
 
 // Once any worker has imported, a failure must terminate the coordinator.
 // Never serve a mixture of new and restored shards.
-fn snapshot_schema(peers: &mut [Peer]) -> io::Result<Schema> {
+fn snapshot_schema(peers: &mut Fleet) -> io::Result<Schema> {
     let mut schema = Schema::new();
-    for reply in round(peers, &Request::Tables)? {
+    for reply in peers.round(&Request::Tables)? {
         let response = reply.map_err(io::Error::other)?;
         for table in response["tables"].as_array().unwrap() {
             let name = table["name"].as_str().unwrap();
@@ -99,7 +91,7 @@ impl Session {
 
 impl Cluster {
     pub fn start(
-        mut peers: Vec<Peer>,
+        mut peers: Fleet,
         mut store: Option<Store>,
         every: u64,
         interval: Duration,
@@ -113,7 +105,7 @@ impl Cluster {
             }
             // Replay only the committed suffix. Suppress side effects and
             // large deltas even if the original session used subscriptions.
-            replies(round(&mut peers, &Request::Subscribe(Some(vec![])))?)?;
+            replies(peers.round(&Request::Subscribe(Some(vec![])))?)?;
             for previous in snapshot..disk.epoch() {
                 let record = disk.read_batch(previous + 1)?;
                 apply(&mut peers, &mut schema, &record.changes)?;
@@ -121,7 +113,7 @@ impl Cluster {
                     last = Some(record);
                 }
             }
-            replies(round(&mut peers, &Request::Subscribe(None))?)?;
+            replies(peers.round(&Request::Subscribe(None))?)?;
             if snapshot != 0 && snapshot == disk.epoch() {
                 last = Some(disk.read_batch(snapshot)?);
             }
@@ -138,6 +130,7 @@ impl Cluster {
             generation: 0,
             peers,
             schema,
+            subscriptions: None,
             store,
             last,
         })
@@ -197,8 +190,11 @@ impl Cluster {
     }
 
     fn control(&mut self, verb: &str, arg: &str) -> Result<Value> {
-        if verb != "restore" && !arg.is_empty() {
+        if !matches!(verb, "restore" | "rebalance") && !arg.is_empty() {
             return Err(format!("usage: {verb}").into());
+        }
+        if verb == "rebalance" {
+            return self.rebalance(arg);
         }
         let store = self
             .store
@@ -241,15 +237,45 @@ impl Cluster {
         }
     }
 
+    fn rebalance(&mut self, arg: &str) -> Result<Value> {
+        if !self.halted {
+            return Err("halt before rebalancing".to_owned().into());
+        }
+        let epoch = self.epoch();
+        let store = self.store.as_mut().unwrap(); // halt requires persistent state
+        if store.snapshot() != epoch || epoch == 0 {
+            return Err("checkpoint the current epoch before rebalancing"
+                .to_owned()
+                .into());
+        }
+        let plan = if arg.is_empty() {
+            let tables = replies(self.peers.round(&Request::Tables)?)?;
+            let counts: Vec<u64> = tables.iter().map(row_count).collect();
+            placement::balance(&counts, self.peers.count(), self.peers.owners())
+        } else {
+            serde_json::from_str(arg)
+                .map_err(|_| "expected rebalance [worker-id,...]".to_owned())?
+        };
+        self.peers.validate(&plan)?;
+        // From the first release until the last subscription, all errors are
+        // fatal. No client can observe a partially migrated world.
+        let moved = self.peers.reassign(plan)?;
+        store.restore_selected(&mut self.peers, &moved)?;
+        let subscribe = Request::Subscribe(self.subscriptions.clone());
+        for reply in self.peers.batch(moved.iter().map(|&id| (id, &subscribe)))? {
+            reply.map_err(io::Error::other)?;
+        }
+        Ok(json!({"epoch":epoch, "halted":true, "moved":moved, "placement":self.peers.owners()}))
+    }
+
     fn query(&mut self, body: &str) -> Result<Value> {
         let target = placement::route(body, true, &mut self.schema.clone(), self.peers.len())?;
         let request = Request::Query(body.to_owned());
         if let Some(i) = target {
-            self.peers[i].send(&request)?;
-            return Ok(self.peers[i].receive()??);
+            return Ok(self.peers.one(i, &request)??);
         }
         let mut rows = BTreeMap::new();
-        for mut response in replies(round(&mut self.peers, &request)?)? {
+        for mut response in replies(self.peers.round(&request)?)? {
             for row in response["rows"].as_array_mut().unwrap().drain(..) {
                 // Match MUD's lexical, variable-name ordered set projection.
                 let key: Vec<_> = row
@@ -269,23 +295,25 @@ impl Cluster {
     fn catalog(&mut self, prefix: &str, status: Option<&Session>) -> Result<Value> {
         let mut tables = BTreeMap::new();
         let mut shards = Vec::new();
-        for (id, response) in replies(round(&mut self.peers, &Request::Tables)?)?
+        let mut worker_rows = vec![0u64; self.peers.count()];
+        for (id, response) in replies(self.peers.round(&Request::Tables)?)?
             .into_iter()
             .enumerate()
         {
-            let mut total = 0;
+            let total = row_count(&response);
             for info in response["tables"].as_array().unwrap() {
                 let name = info["name"].as_str().unwrap();
                 let count = info["count"].as_u64().unwrap();
-                total += count;
                 if name.starts_with(prefix) {
                     *tables.entry(name.to_owned()).or_insert(0u64) += count;
                 }
             }
+            worker_rows[self.peers.owners()[id]] += total;
             shards.push(json!({"shard":id, "rows":total}));
         }
         if let Some(session) = status {
             return Ok(json!({"epoch":self.epoch(), "shards":shards,
+                "placement":self.peers.owners(), "worker_rows":worker_rows,
                 "persistent":self.store.is_some(), "in_transaction":session.in_transaction(),
                 "halted":self.halted, "durability":self.store.as_ref().map(|s| s.durability),
                 "durable_epoch":self.store.as_ref().map(Store::epoch),
@@ -312,7 +340,10 @@ impl Cluster {
             return Err("transaction invalidated by halt".to_owned().into());
         }
         let (verb, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        if matches!(verb, "checkpoint" | "halt" | "resume" | "restore") {
+        if matches!(
+            verb,
+            "checkpoint" | "halt" | "resume" | "restore" | "rebalance"
+        ) {
             if session.in_transaction() {
                 return Err("finish the open transaction first".to_owned().into());
             }
@@ -351,8 +382,7 @@ impl Cluster {
             return self.catalog(arg.trim(), None);
         }
         if verb == "rules" {
-            self.peers[0].send(&Request::Rules)?;
-            let mut value = self.peers[0].receive()??;
+            let mut value = self.peers.one(0, &Request::Rules)??;
             value["rules"]
                 .as_array_mut()
                 .unwrap()
@@ -372,7 +402,8 @@ impl Cluster {
             } else {
                 Some(serde_json::from_str(arg).map_err(|e| e.to_string())?)
             };
-            replies(round(&mut self.peers, &Request::Subscribe(names))?)?;
+            replies(self.peers.round(&Request::Subscribe(names.clone()))?)?;
+            self.subscriptions = names;
             return Ok(ok);
         }
         if let Some(batch) = &mut session.pending {
@@ -387,7 +418,16 @@ impl Cluster {
     }
 }
 
-fn apply(peers: &mut [Peer], schema: &mut Schema, changes: &[String]) -> Result<Value> {
+fn row_count(response: &Value) -> u64 {
+    response["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["count"].as_u64().unwrap())
+        .sum()
+}
+
+fn apply(peers: &mut Fleet, schema: &mut Schema, changes: &[String]) -> Result<Value> {
     let mut next = schema.clone();
     let mut partitions = vec![Vec::new(); peers.len()];
     for line in changes {
@@ -404,33 +444,23 @@ fn apply(peers: &mut [Peer], schema: &mut Schema, changes: &[String]) -> Result<
             }
         }
     }
-    let mut active = Vec::new();
-    for (i, batch) in partitions.into_iter().enumerate() {
-        if !batch.is_empty() {
-            peers[i].send(&Request::Stage(batch))?;
-            active.push(i);
-        }
-    }
-    let staged = active
-        .iter()
-        .map(|&i| peers[i].receive())
-        .collect::<io::Result<_>>()?;
+    let active: Vec<_> = partitions
+        .into_iter()
+        .enumerate()
+        .filter(|(_, batch)| !batch.is_empty())
+        .map(|(id, batch)| (id, Request::Stage(batch)))
+        .collect();
+    let staged = peers.batch(active.iter().map(|(id, req)| (*id, req)))?;
     if let Err(err) = replies(staged) {
-        for &i in &active {
-            peers[i].send(&Request::Abort)?;
-        }
-        for i in active {
-            peers[i].receive()?.map_err(io::Error::other)?;
+        for reply in peers.batch(active.iter().map(|(id, _)| (*id, &Request::Abort)))? {
+            reply.map_err(io::Error::other)?;
         }
         return Err(err);
     }
-    for &i in &active {
-        peers[i].send(&Request::Commit)?;
-    }
     let merge = active.len() > 1;
     let mut result = json!({"added":[], "removed":[]});
-    for i in active {
-        let mut delta = peers[i].receive()?.map_err(io::Error::other)?;
+    for reply in peers.batch(active.iter().map(|(id, _)| (*id, &Request::Commit)))? {
+        let mut delta = reply.map_err(io::Error::other)?;
         for key in ["added", "removed"] {
             result[key]
                 .as_array_mut()

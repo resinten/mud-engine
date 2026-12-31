@@ -24,6 +24,7 @@ def session(command):
                 raise RuntimeError(reply["error"])
             return reply
 
+        call.pid = process.pid
         yield call
         process.stdin.close()
         if process.wait():

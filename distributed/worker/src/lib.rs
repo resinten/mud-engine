@@ -1,7 +1,8 @@
-//! A worker owns exactly one private MUD world. EOF discards tentative state.
+//! Each assigned partition has a private MUD world. EOF discards tentative state.
 use mud::Engine;
 use mud_cluster_protocol::{receive, send, transfer, Reply, Request, VERSION};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, Write};
 
@@ -24,12 +25,30 @@ pub fn run(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
         return Err(io::Error::other("incompatible coordinator"));
     }
     send(&mut output, &Reply::Ok(json!(VERSION)))?;
-    let mut engine = Engine::default();
-    let mut subscribed: Option<Vec<String>> = None;
-    while let Some(request) = receive(&mut input)? {
+    let mut worlds = BTreeMap::new();
+    while let Some((id, request)) = receive::<(usize, Request)>(&mut input)? {
+        if matches!(request, Request::Create) {
+            if worlds
+                .insert(id, (Engine::default(), None::<Vec<String>>))
+                .is_some()
+            {
+                return Err(io::Error::other("duplicate partition"));
+            }
+            send(&mut output, &Reply::Ok(Value::Null))?;
+            continue;
+        }
+        let (engine, subscribed) = worlds
+            .get_mut(&id)
+            .ok_or_else(|| io::Error::other("unassigned partition"))?;
         let reply = match request {
-            Request::Hello(_) => return Err(io::Error::other("unexpected handshake")),
-            Request::Stage(changes) => stage(&mut engine, changes),
+            Request::Release => {
+                worlds.remove(&id);
+                Ok(Value::Null)
+            }
+            Request::Hello(_) | Request::Create => {
+                return Err(io::Error::other("unexpected handshake"))
+            }
+            Request::Stage(changes) => stage(engine, changes),
             Request::Abort if engine.in_transaction() => engine.execute("rollback"),
             Request::Abort => Ok(Value::Null),
             Request::Commit => engine.execute("commit"),
@@ -37,12 +56,12 @@ pub fn run(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
             Request::Rules => engine.execute("rules"),
             Request::Query(body) => engine.execute(&format!("?{body}")),
             Request::Subscribe(Some(names)) => engine.subscribe(names.clone()).map(|_| {
-                subscribed = Some(names);
+                *subscribed = Some(names);
                 Value::Null
             }),
             Request::Subscribe(None) => {
                 engine.subscribe_all();
-                subscribed = None;
+                *subscribed = None;
                 Ok(Value::Null)
             }
             Request::Export => {
@@ -61,9 +80,9 @@ pub fn run(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
                 transfer(&mut input, &mut File::create(&path)?, len)?;
                 // Import failure is fatal. Release the old world before
                 // allocating a decoded shard and rebuilding its indexes.
-                engine = Engine::default();
+                *engine = Engine::default();
                 engine.load(path).map_err(io::Error::other)?;
-                if let Some(names) = &subscribed {
+                if let Some(names) = subscribed.as_ref() {
                     engine.subscribe(names.clone()).map_err(io::Error::other)?;
                 }
                 Ok(Value::Null)

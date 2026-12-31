@@ -11,3 +11,6 @@ __pycache__/
 *.whl
 /dist-python/
 /java/target/
+/csharp/**/bin/
+/csharp/**/obj/
+/csharp/artifacts/

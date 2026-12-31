@@ -33,6 +33,21 @@ Build the JAR and platform library with `bash java/build.sh test`.
 It supports transactional updates, indexed bulk reads, prepared joins
 and [checkpoint exchange with Python](java/README.md#compare-with-python).
 
+## C# and Unity (preview)
+
+The [C# binding](csharp/README.md) targets .NET Standard 2.1 and uses
+the typed C ABI. The [C# workflow](https://github.com/resinten/mud-engine/actions/workflows/csharp.yml)
+builds desktop plugin bundles and a NuGet package. Use the managed and
+native libraries from the same build.
+
+```csharp
+using Resinten.Mud;
+
+using var world = new MudEngine();
+world.ApplyFacts(add: new[] { new Fact("Player", "tom") });
+bool present = world.Contains("Player", "tom");
+```
+
 ## Play the Godot example
 
 [Last Light](examples/last_light) is a short point-and-click game. Hover

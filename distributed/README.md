@@ -63,13 +63,69 @@ The last two requests return the same removal. Only an exact retry of the most r
 
 ## Who connects to the coordinator?
 
-One application owns the coordinator process through stdin/stdout. It can send every normal query and control command on that stream. It also owns subscriptions, numbered batches and the corresponding replies. Closing stdin stops the cluster. The standard executable has no application socket for a second producer.
+| Launch | Connections | Lifetime |
+| --- | --- | --- |
+| `mud-cluster` | One application on stdin/stdout | Ends on stdin EOF |
+| `mud-cluster --serve 127.0.0.1:7432` | Up to 64 authenticated TCP sessions, including the pretty console | Persists across disconnects and ignores stdin |
+| Development build with `--debug` or `--debug-write` | One stdin application plus one temporary console | Ends on stdin EOF |
 
-The development console adds a separate authenticated session for inspecting the same committed state while the application keeps its stream. An operator can query a view without consuming the producer's next reply. The coordinator executes one command at a time, so a long console query can delay ingestion. The console receives its own replies and does not mirror the producer's change stream.
+Each mode uses the same partitioned coordinator. Workers do not listen for connections. The default launch and the standalone `mud` engine are unchanged.
+
+## Run a multi-client server
+
+Use the standard build. Run this in a shell to try the service locally with a temporary pair of credentials. In a deployment, inject persistent credentials through your secret manager. The write credential grants full administrative access, including restore and shutdown.
+
+```sh
+export MUD_CLUSTER_TOKEN="$(openssl rand -hex 16)"
+export MUD_CLUSTER_READ_TOKEN="$(openssl rand -hex 16)"
+./mud-cluster --serve 127.0.0.1:7432 --workers 2 --partitions 8 --state ./world &
+# Wait for the listening message before running the next command.
+MUD_DEBUG_TOKEN="$MUD_CLUSTER_TOKEN" ./mud --connect 7432 --pretty
+```
+
+The coordinator prints the bound address and port on stderr after recovery. Wait for that line before connecting. Use port 0 to request an ephemeral port. The stock client reads `MUD_DEBUG_TOKEN` or prompts at the terminal. Type `:quit` to close only that client. Use the read token for a second console while a producer is running. In a shell with the same environment you can also run
+
+```sh
+printf 'status\n?Player(t,name)\n' | MUD_DEBUG_TOKEN="$MUD_CLUSTER_READ_TOKEN" ./mud --connect 7432 --json
+```
+
+**TCP is plaintext.** Keep the listener on loopback and use SSH port forwarding for remote clients, or put an authenticated TLS tunnel in front of it. For example, run `ssh -N -L 7432:127.0.0.1:7432 coordinator-host` on your workstation. Binding a non-loopback address exposes the service on that network. Never expose tokens or application traffic on an untrusted network. Worker SSH settings do not encrypt the client connection.
+
+### Wire protocol
+
+Open a TCP connection and send the case-sensitive 32-digit hex token and an LF within five seconds. The write token is required at startup. The optional read token must be distinct. Failed logins are closed without a reply. A successful login returns one JSON line such as `{"connected":true,"writable":true}`. Read credentials allow queries, `status`, `tables` and `rules`. Do not combine `--serve` with development console flags.
+
+After login, send one UTF-8 command per LF-terminated line and read one JSON reply per command. Wait for the reply before sending more. Invalid commands return an `error` field. Oversized, incomplete or invalid UTF-8 lines close only that session. The raw service accepts up to 8 MiB per line including LF. The stock interactive client retains its 64 KiB command limit and ten-second read timeout. Use a raw client with a suitable timeout for long operations.
+
+A minimal Python session from the unpacked archive uses the helper in `examples/service.py`.
+
+```python
+import json
+import os
+from examples.service import connect
+
+with connect(7432, os.environ["MUD_CLUSTER_TOKEN"]) as call:
+    print(call('subscribe ["Visible"]'))
+    print(call(json.dumps([
+        "Visible(t,n) :- Player(t,n)",
+        'Player(1,"tom")',
+    ])))
+    print(call("?Visible(1,name)"))
+```
+
+### Ordering and recovery
+
+- Every connection has a private transaction buffer. Other clients can commit during a `begin` block. Reads see the latest committed state, including other writers' commits, and exclude staged edits. The coordinator executes one command at a time and assigns one global epoch per successful commit. A long query or checkpoint delays other requests.
+- A JSON array of signed or unsigned change strings is a single atomic server batch. This lets independent writers commit without guessing the next epoch. Unnumbered changes have no retry guarantee. A disconnected client loses staged edits. A submitted commit may still succeed if the connection drops before its reply.
+- The original numbered batch format is for one sequenced producer. Exact retries of the latest epoch return the **original** reply, including its original filter. A later commit by any writer replaces the retry record. Use a read token for observers.
+- `subscribe` filters only that connection's own commit replies. New connections receive all their own changes by default. No unsolicited notifications are sent. Reads always see all tables. Use `status` to inspect the shared epochs and the calling session's transaction state.
+- Timed checkpoints continue with zero clients. `halt` invalidates all earlier open transactions. For a planned stop with persistent state, pause producers, send `halt`, then `checkpoint`, wait for success and send `shutdown` as a writer. Shutdown does not save implicitly. It closes the coordinator and other sessions. A worker or storage failure still stops the whole coordinator to prevent partial results.
+
+See [scaling measurements](SCALING.md) for a multi-writer benchmark with local and SSH workers.
 
 ## Attach a live console
 
-The standard build excludes the debug listener. Download the **mud-cluster-development-only** archive for your platform to get a development coordinator and the regular `mud` client. Even this build opens no listener until you pass a debug flag. Workers never listen.
+The standard build excludes the debug listener. Download the **mud-cluster-development-only** archive for your platform to get a development coordinator and the regular `mud` client. Both builds open a listener only on explicit request. This section covers attaching to a coordinator using stdin. Workers never listen.
 
 Start the coordinator in one terminal. Leave its stdin open for your application or interactive commands.
 
@@ -179,7 +235,7 @@ The first checkpoint saves the current epoch. The coordinator streams each affec
 
 ### Rebalance while running
 
-To move partitions among already connected workers, pause the producer and issue the following commands one at a time through stdin or a write-enabled console. Verify each reply before continuing.
+To move partitions among already connected workers, pause the producer and issue the following commands one at a time through stdin, a server writer or a write-enabled console. Verify each reply before continuing.
 
 ```text
 halt
@@ -216,7 +272,7 @@ Supplying either frequency flag replaces the default schedule. Zero disables tha
 
 ### Restore from a client
 
-Use stdin or an authenticated write-enabled debug terminal. Pause the source first, finish open transactions and inspect `status`. For example, if checkpoint 42 is the recovery target, run
+Use stdin, a server writer or an authenticated write-enabled debug terminal. Pause the source first, finish open transactions and inspect `status`. For example, if checkpoint 42 is the recovery target, run
 
 ```text
 halt
@@ -241,7 +297,7 @@ With local storage, allow disk for the journal and old and new snapshots on the 
 
 ## Scope of this first version
 
-This is an experimental single-coordinator runtime. State can span multiple workers' RAM. The coordinator holds the current batch, its output, the latest retry record and any query results in memory. Filter subscriptions and prefer bounded queries. Client lines and transactions are limited to 8 MiB. A client line exceeding that size or a worker frame over 64 MiB ends the session. Binary snapshot transfers stream separately.
+This is an experimental single-coordinator runtime. State can span multiple workers' RAM. The coordinator holds the current batch, its output, the latest retry record and any query results in memory. Filter subscriptions and prefer bounded queries. Client lines and transactions are limited to 8 MiB. An oversized client line ends the input session. A worker frame over 64 MiB stops the coordinator. Binary snapshot transfers stream separately.
 
 Plan capacity using the largest shard and total encoded snapshot size. The coordinator streams one shard through disk at a time. Each worker encodes one full partition at a time in memory and, on restore, releases its old partition before loading the encoded bytes and rebuilding indexes. A failed live import stops the cluster before it can serve a mixed world. Checkpoints still pause commits for the full serial export. For example, 1 TiB of encoded data over a single 10 Gbit/s link takes at least 14.7 minutes per pass before serialization, disk or upload overhead. Measure actual snapshot bytes and pause times before choosing an interval. Terabyte-scale operation is unverified.
 

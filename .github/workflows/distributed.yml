@@ -42,9 +42,13 @@ jobs:
       - run: cargo test --locked --release --workspace --manifest-path distributed/Cargo.toml
       - name: Verify default launch and core isolation
         run: python distributed/smoke.py
+      - name: Verify authenticated multi-client sessions
+        run: python distributed/server_smoke.py
       - name: Replay the example stream
         if: runner.os == 'Linux'
-        run: python distributed/examples/stream.py
+        run: |
+          python distributed/examples/stream.py
+          python distributed/examples/scaling.py --counts 1 2 --trials 1 --entities 4096 --skew --dedicate
       - name: Test the optional S3 adapter against a local emulator
         run: |
           python -m pip wheel --no-deps ./distributed/adapters/s3 -w adapter
@@ -54,7 +58,15 @@ jobs:
         run: |
           mkdir package
           cp distributed/target/release/${{ matrix.exe }} distributed/{demo.mud,README.md} package/
-          cp distributed/STATE.md adapter/*.whl package/
+          cp distributed/{STATE,SCALING}.md adapter/*.whl package/
+          mkdir package/examples package/benchmarks
+          cp distributed/benchmarks/serve-scaling.csv package/benchmarks/
+          cp distributed/examples/{service,scaling}.py package/examples/
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp target/release/mud.exe package/
+          else
+            cp target/release/mud package/
+          fi
           cd package
           ./${{ matrix.exe }} < demo.mud > ../demo.jsonl
           grep -q '"name":"tom"' ../demo.jsonl
@@ -71,7 +83,10 @@ jobs:
           python distributed/debug_smoke.py
           mkdir development
           cp distributed/target/release/${{ matrix.exe }} distributed/{demo.mud,README.md} development/
-          cp distributed/STATE.md adapter/*.whl development/
+          cp distributed/{STATE,SCALING}.md adapter/*.whl development/
+          mkdir development/examples development/benchmarks
+          cp distributed/benchmarks/serve-scaling.csv development/benchmarks/
+          cp distributed/examples/{service,scaling}.py development/examples/
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp target/release/mud.exe development/
           else

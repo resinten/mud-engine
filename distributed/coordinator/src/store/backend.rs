@@ -118,6 +118,8 @@ impl Plugin {
             ));
         }
         let mut child = Command::new(program)
+            .env_remove("MUD_CLUSTER_TOKEN")
+            .env_remove("MUD_CLUSTER_READ_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

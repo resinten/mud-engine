@@ -52,6 +52,8 @@ pub struct Cluster {
 // Staging is private to each input. Every read goes to the committed workers.
 #[derive(Default)]
 pub struct Session {
+    network: bool,
+    subscriptions: Option<Vec<String>>,
     pending: Option<Vec<String>>,
     size: usize,
     generation: u64,
@@ -84,6 +86,17 @@ fn snapshot_schema(peers: &mut Fleet) -> io::Result<Schema> {
 }
 
 impl Session {
+    pub fn network() -> Self {
+        Self {
+            network: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn discard_batch(&mut self) {
+        self.pending = None;
+    }
+
     pub fn in_transaction(&self) -> bool {
         self.pending.is_some()
     }
@@ -140,7 +153,22 @@ impl Cluster {
         self.last.as_ref().map_or(0, |r| r.epoch)
     }
 
-    fn commit(&mut self, changes: Vec<String>, requested: Option<u64>) -> Result<Value> {
+    // Workers only evaluate one commit at a time. Reuse their current filter
+    // when possible and switch it before a different session's commit.
+    fn filter(&mut self, names: &Option<Vec<String>>) -> Result<()> {
+        if self.subscriptions != *names {
+            replies(self.peers.round(&Request::Subscribe(names.clone()))?)?;
+            self.subscriptions.clone_from(names);
+        }
+        Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        session: &Session,
+        changes: Vec<String>,
+        requested: Option<u64>,
+    ) -> Result<Value> {
         if let (Some(record), Some(epoch)) = (&self.last, requested) {
             if epoch == record.epoch && changes == record.changes {
                 return Ok(record.reply.clone());
@@ -152,6 +180,9 @@ impl Cluster {
             .ok_or("epoch exhausted".to_string())?;
         if requested.is_some_and(|n| n != epoch) {
             return Err(format!("expected epoch {epoch} or exact retry of latest batch").into());
+        }
+        if session.network {
+            self.filter(&session.subscriptions)?;
         }
         let mut reply = apply(&mut self.peers, &mut self.schema, &changes)?;
         reply["epoch"] = json!(epoch);
@@ -361,7 +392,7 @@ impl Cluster {
     pub fn execute(&mut self, session: &mut Session, line: &str) -> Result<Value> {
         let result = self.command(session, line.trim());
         if result.is_err() {
-            session.pending = None;
+            session.discard_batch();
         }
         result
     }
@@ -400,7 +431,7 @@ impl Cluster {
             return if line == "rollback" {
                 Ok(ok)
             } else {
-                self.commit(batch, None)
+                self.commit(session, batch, None)
             };
         }
         if let Some(query) = line.strip_prefix('?') {
@@ -420,21 +451,30 @@ impl Cluster {
                 .retain(|r| r.as_str().unwrap().starts_with(arg.trim()));
             return Ok(value);
         }
-        if line.starts_with('{') || verb == "subscribe" {
+        if line.starts_with('{')
+            || verb == "subscribe"
+            || (session.network && line.starts_with('['))
+        {
             if session.pending.is_some() {
                 return Err("finish the open transaction first".to_owned().into());
             }
+            // Concurrent writers can submit a complete batch without racing
+            // to guess the next global epoch. Only numbered batches retry.
+            if line.starts_with('[') {
+                let changes = serde_json::from_str(line).map_err(|e| e.to_string())?;
+                return self.commit(session, changes, None);
+            }
             if line.starts_with('{') {
                 let batch: Batch = serde_json::from_str(line).map_err(|e| e.to_string())?;
-                return self.commit(batch.changes, Some(batch.epoch));
+                return self.commit(session, batch.changes, Some(batch.epoch));
             }
             let names = if arg.trim() == "*" {
                 None
             } else {
                 Some(serde_json::from_str(arg).map_err(|e| e.to_string())?)
             };
-            replies(self.peers.round(&Request::Subscribe(names.clone()))?)?;
-            self.subscriptions = names;
+            self.filter(&names)?;
+            session.subscriptions = names;
             return Ok(ok);
         }
         if let Some(batch) = &mut session.pending {
@@ -445,7 +485,7 @@ impl Cluster {
             batch.push(line.into());
             return Ok(ok);
         }
-        self.commit(vec![line.into()], None)
+        self.commit(session, vec![line.into()], None)
     }
 }
 

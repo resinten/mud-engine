@@ -41,6 +41,8 @@ impl Peer {
             local
         };
         let mut child = command
+            .env_remove("MUD_CLUSTER_TOKEN")
+            .env_remove("MUD_CLUSTER_READ_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;

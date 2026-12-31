@@ -60,7 +60,7 @@ jobs:
           cp distributed/target/release/${{ matrix.exe }} distributed/{demo.mud,README.md} package/
           cp distributed/{STATE,SCALING}.md adapter/*.whl package/
           mkdir package/examples package/benchmarks
-          cp distributed/benchmarks/serve-scaling.csv package/benchmarks/
+          cp distributed/benchmarks/*.csv package/benchmarks/
           cp distributed/examples/{service,scaling}.py package/examples/
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp target/release/mud.exe package/
@@ -85,7 +85,7 @@ jobs:
           cp distributed/target/release/${{ matrix.exe }} distributed/{demo.mud,README.md} development/
           cp distributed/{STATE,SCALING}.md adapter/*.whl development/
           mkdir development/examples development/benchmarks
-          cp distributed/benchmarks/serve-scaling.csv development/benchmarks/
+          cp distributed/benchmarks/*.csv development/benchmarks/
           cp distributed/examples/{service,scaling}.py development/examples/
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp target/release/mud.exe development/

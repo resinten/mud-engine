@@ -759,3 +759,27 @@ fn skewed_tenants_are_independently_movable_without_changing_the_small_tenants()
         assert_eq!(c.call(&format!("?View({t},72)"))["rows"], json!([{}]));
     }
 }
+
+#[test]
+fn grouped_worker_replies_larger_than_a_pipe_and_rejected_stages_stay_aligned() {
+    let mut c = Client::with_options(
+        None,
+        2,
+        &["--partitions", "8", "--placement", "[1,0,1,0,0,1,0,1]"],
+    );
+    let mut changes: Vec<_> = (0..8)
+        .map(|id| format!(r#"Item({id},"{}")"#, "a".repeat(100_000)))
+        .collect();
+    let request = |changes: &[String]| json!({"epoch":1, "changes":changes}).to_string();
+    changes.push("Bad(2,unbound)".into());
+    assert!(c.call(&request(&changes))["error"].is_string());
+    assert_eq!(c.call("tables")["tables"], json!([]));
+    changes.pop();
+    let committed = c.call(&request(&changes));
+    assert_eq!(committed["added"].as_array().unwrap().len(), 8);
+    assert_eq!(c.call("?Item(k,v)")["rows"].as_array().unwrap().len(), 8);
+    let status = c.call("status");
+    assert_eq!(status["epoch"], 1);
+    assert_eq!(status["worker_rows"], json!([4, 4]));
+    assert_eq!(c.call(&request(&changes)), committed);
+}

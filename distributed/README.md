@@ -179,7 +179,7 @@ See [State adapters](STATE.md) for credentials, recovery, permissions, costs and
 
 Use 1–256 local workers or repeat `--ssh` once per remote worker. Install the same `mud-cluster` build for each host's architecture on its noninteractive PATH. Use trusted hosts with preconfigured SSH authentication and verified host keys. The coordinator invokes `mud-cluster worker` over each private SSH session. SSH config aliases work. Remote startup scripts must keep stdout clear. Closing a session discards the worker's world.
 
-For local state, choose a dedicated directory on a durable filesystem. An exclusive lock prevents a second local writer. The coordinator serializes commands and stages changes on every affected worker before committing. Transport, publication and worker failures stop the coordinator. After restarting with the same location and partition count, read `status` to find the recovered epoch. Upgrade coordinator and worker binaries together. The worker protocol changed in this version.
+For local state, choose a dedicated directory on a durable filesystem. An exclusive lock prevents a second local writer. The coordinator serializes commands and stages changes on every affected worker before committing. Transport, publication and worker failures stop the coordinator. After restarting with the same location and partition count, read `status` to find the recovered epoch. Upgrade coordinator and worker binaries together. Worker protocol v3 groups partition operations by worker automatically. Client commands and saved state are unchanged. See the [paired benchmark](SCALING.md#grouping-requests-by-worker).
 
 ### Distribute state across VMs
 
